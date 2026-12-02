@@ -64,7 +64,7 @@ export function calculatePayroll(
       .forEach((a) => {
         const dt = new Date(a.device_time);
         const inTotal = dt.getHours() * 60 + dt.getMinutes();
-        if (inTotal >= 3 * 60 && inTotal <= 7 * 60 + 30 && inTotal < startTotal) {
+        if (inTotal >= 3 * 60 && inTotal <= 7 * 60 && inTotal < startTotal) {
           otHours += (startTotal - inTotal) / 60;
         }
       });
@@ -83,7 +83,7 @@ export function calculatePayroll(
         if (outTotal < 3 * 60) {
           outTotal += 24 * 60;
         }
-        if (outTotal > endTotal) {
+        if (outTotal >= 17 * 60 + 31 && outTotal > endTotal) {
           const otMins = outTotal - endTotal;
           if (otMins > afternoonGrace) {
             otHours += otMins / 60;

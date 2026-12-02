@@ -99,13 +99,13 @@ export function calculatePayroll(
             } else if (inTotal < startTotal - 30) {
               otHours += (startTotal - inTotal) / 60;
             }
-          } else if (inTotal <= 7 * 60 + 30 && inTotal < startTotal) {
+          } else if (inTotal <= 7 * 60 && inTotal < startTotal) {
             otHours += (startTotal - inTotal) / 60;
           }
         }
       });
 
-    // 2. Afternoon Out OT (past afternoonEnd, rendered when 5:30 above, only when approved)
+    // 2. Afternoon Out OT (past afternoonEnd, starting at 5:31 PM and past grace, only when approved)
     attendance
       .filter(
         (a) =>
@@ -119,7 +119,7 @@ export function calculatePayroll(
         if (outTotal < 3 * 60) {
           outTotal += 24 * 60;
         }
-        if (outTotal >= 17 * 60 + 30 && outTotal > endTotal) {
+        if (outTotal >= 17 * 60 + 31 && outTotal > endTotal) {
           const otMins = outTotal - endTotal;
           if (otMins > afternoonGrace) {
             otHours += otMins / 60;

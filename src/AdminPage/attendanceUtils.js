@@ -152,8 +152,8 @@ export function determineAttendanceStatus(
       }
     }
 
-    // Standard global morning punch (early-in is 03:00 AM to 07:30 AM before morningStart)
-    if (nowMinutes >= 3 * 60 && nowMinutes <= 7 * 60 + 30 && nowMinutes < morningStart) {
+    // Standard global morning punch (early-in is 03:00 AM to 07:00 AM before morningStart)
+    if (nowMinutes >= 3 * 60 && nowMinutes <= 7 * 60 && nowMinutes < morningStart) {
       return "early-in";
     } else if (nowMinutes <= morningStart + morningGrace) {
       return "on-time";

@@ -41,8 +41,11 @@ async function runTests() {
   assert.strictEqual(determineAttendanceStatus("17:25", "time-out", utilitySettings), "on-time", "UTILITY 17:25 should be on-time");
   assert.strictEqual(determineAttendanceStatus("17:35", "time-out", utilitySettings), "overtime", "UTILITY 17:35 should be overtime");
 
-  // Test Standard unit rules
-  assert.strictEqual(determineAttendanceStatus("07:15", "time-in", standardSettings), "early-in", "Standard 07:15 should be early-in");
+  // Test Standard unit rules (early-in is 03:00 AM - 07:00 AM; 07:01 AM - 08:00 AM is on-time)
+  assert.strictEqual(determineAttendanceStatus("03:00", "time-in", standardSettings), "early-in", "Standard 03:00 should be early-in");
+  assert.strictEqual(determineAttendanceStatus("07:00", "time-in", standardSettings), "early-in", "Standard 07:00 should be early-in");
+  assert.strictEqual(determineAttendanceStatus("07:01", "time-in", standardSettings), "on-time", "Standard 07:01 should be on-time");
+  assert.strictEqual(determineAttendanceStatus("07:15", "time-in", standardSettings), "on-time", "Standard 07:15 should be on-time");
   assert.strictEqual(determineAttendanceStatus("08:00", "time-in", standardSettings), "on-time", "Standard 08:00 should be on-time");
   assert.strictEqual(determineAttendanceStatus("08:01", "time-in", standardSettings), "late", "Standard 08:01 should be late");
 
@@ -55,13 +58,21 @@ async function runTests() {
   };
   assert.strictEqual(getAttendanceStatus(royRecord, standardSettings), "on-time", "Roy (UTILITY) at 07:12 should get on-time badge");
 
-  const otherRecord = {
+  const otherEarlyRecord = {
+    person_id: "1",
+    department: "IT-TECHNICAL",
+    event: "time-in",
+    device_time: "2026-11-13 07:00:00",
+  };
+  assert.strictEqual(getAttendanceStatus(otherEarlyRecord, standardSettings), "early-in", "Other dept at 07:00 should get early-in badge");
+
+  const otherOnTimeRecord = {
     person_id: "1",
     department: "IT-TECHNICAL",
     event: "time-in",
     device_time: "2026-11-13 07:12:34",
   };
-  assert.strictEqual(getAttendanceStatus(otherRecord, standardSettings), "early-in", "Other dept at 07:12 should get early-in badge");
+  assert.strictEqual(getAttendanceStatus(otherOnTimeRecord, standardSettings), "on-time", "Other dept at 07:12 should get on-time badge");
   console.log("✓ JavaScript attendanceUtils tests passed!");
 
   // 2. Database Schema Tests
@@ -97,10 +108,11 @@ async function runTests() {
       { dept: "UTILITY", pid: "11", name: "Roy", time: "2026-12-07 17:05:00", expSlot: "afternoon_time_out", expStatus: "on-time", expEvent: "time-out" },
       { dept: "UTILITY", pid: "11", name: "Roy", time: "2026-12-08 17:45:00", expSlot: "afternoon_time_out", expStatus: "overtime", expEvent: "time-out" },
 
-      // Non-UTILITY test punch (should follow global 8:00 AM schedule)
-      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-09 07:15:00", expSlot: "morning_time_in", expStatus: "early-in", expEvent: "time-in" },
-      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-10 08:00:00", expSlot: "morning_time_in", expStatus: "on-time", expEvent: "time-in" },
-      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-11 08:05:00", expSlot: "morning_time_in", expStatus: "late", expEvent: "time-in" },
+      // Non-UTILITY test punch (should follow global 8:00 AM schedule; early-in 03:00-07:00)
+      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-09 07:00:00", expSlot: "morning_time_in", expStatus: "early-in", expEvent: "time-in" },
+      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-10 07:15:00", expSlot: "morning_time_in", expStatus: "on-time", expEvent: "time-in" },
+      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-11 08:00:00", expSlot: "morning_time_in", expStatus: "on-time", expEvent: "time-in" },
+      { dept: "IT-TECHNICAL", pid: "1", name: "Paul Bert", time: "2026-12-12 08:05:00", expSlot: "morning_time_in", expStatus: "late", expEvent: "time-in" },
     ];
 
     for (let i = 0; i < testCases.length; i++) {

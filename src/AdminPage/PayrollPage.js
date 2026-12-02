@@ -430,6 +430,10 @@ export default function PayrollPage() {
             ? (parseTime(personDeptRate.morning_start) || 420)
             : (isUtilityPerson ? 420 : schedMorningStart);
 
+          const personOnTimeUntil = personDeptRate?.has_custom_workhours && personDeptRate.on_time_until
+            ? (parseTime(personDeptRate.on_time_until) || 480)
+            : (isUtilityPerson ? 480 : null);
+
           const personSchedAfternoonEnd = personDeptRate?.has_custom_workhours && personDeptRate.afternoon_end
             ? (parseTime(personDeptRate.afternoon_end) || 1020)
             : (isUtilityPerson ? 1020 : schedAfternoonEnd);
@@ -441,18 +445,26 @@ export default function PayrollPage() {
             let dayOtMins = 0;
             let dayNsdMins = 0;
 
-            // Early-in computation: punch before shift start (e.g. before 07:00 AM for UTILITY, or before 08:00 AM for standard)
-            if (
-              mIn !== null &&
-              mIn >= 3 * 60 &&
-              mIn < personSchedMorningStart
-            ) {
-              totalEarlyInMins += personSchedMorningStart - mIn;
-              dayOtMins += personSchedMorningStart - mIn;
+            // Early-in OT: 03:00 AM - 07:00 AM for standard departments; custom on-time window (e.g. UTILITY 07:00-08:00) has no early-in OT
+            if (mIn !== null && mIn >= 3 * 60) {
+              let earlyMins = 0;
+              if (personOnTimeUntil !== null) {
+                if (mIn < personSchedMorningStart - 30) {
+                  earlyMins = personSchedMorningStart - mIn;
+                }
+              } else if (mIn <= 7 * 60 && mIn < personSchedMorningStart) {
+                earlyMins = personSchedMorningStart - mIn;
+              }
+              if (earlyMins > 0) {
+                totalEarlyInMins += earlyMins;
+                if (!isEarlyInWaived) {
+                  dayOtMins += earlyMins;
+                }
+              }
             }
             if (aOut !== null) {
               const effectiveAOut = aOut < 3 * 60 ? aOut + 24 * 60 : aOut;
-              if (effectiveAOut > personSchedAfternoonEnd) {
+              if (effectiveAOut >= 17 * 60 + 31 && effectiveAOut > personSchedAfternoonEnd) {
                 const otMins = effectiveAOut - personSchedAfternoonEnd;
                 if (otMins > schedAfternoonGrace) {
                   totalAfterOtMins += otMins;
@@ -2189,11 +2201,11 @@ export default function PayrollPage() {
               const mStartMin = parseT(schedMorningStart) || 480;
               const aEndMin = parseT(schedAfternoonEnd);
 
-              // Early-in computation: punch before shift start added to OT
+              // Early-in computation: 03:00 AM - 07:00 AM for standard departments; UTILITY excludes 07:00-08:00 on-time window
               if (
                 typeof mInMin === "number" &&
                 mInMin >= 3 * 60 &&
-                (isPdfUtility ? mInMin < mStartMin : (mInMin <= 7 * 60 + 30 && mInMin < mStartMin))
+                (isPdfUtility ? mInMin < mStartMin - 30 : (mInMin <= 7 * 60 && mInMin < mStartMin))
               ) {
                 totalOtMinutes += mStartMin - mInMin;
               }
@@ -2202,7 +2214,7 @@ export default function PayrollPage() {
                 typeof aEndMin === "number"
               ) {
                 const effectiveAOutMin = aOutMin < 3 * 60 ? aOutMin + 24 * 60 : aOutMin;
-                if (effectiveAOutMin > aEndMin) {
+                if (effectiveAOutMin >= 17 * 60 + 31 && effectiveAOutMin > aEndMin) {
                   const otM = effectiveAOutMin - aEndMin;
                   if (otM > schedAfternoonGrace) totalOtMinutes += otM;
                 }

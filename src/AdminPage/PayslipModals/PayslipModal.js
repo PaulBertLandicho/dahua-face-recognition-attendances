@@ -518,8 +518,8 @@ export default function PayslipModal({
 
   // Single unified helper: computes row overtime and manage button eligibility
   // Rules:
-  // 1. Manage button renders IF AND ONLY IF time out is 5:30 PM (17:30) or above
-  // 2. 7:00-8:00 is on-time window with NO early-in OT computed
+  // 1. Afternoon OT starts at 5:31 PM (17:31) and above (past 30-min grace)
+  // 2. 7:00-8:00 is on-time window for UTILITY with NO early-in OT computed
   const computeRowOt = (rec) => {
     let otMinutes = 0;
     let earlyInHoursForRow = 0;
@@ -533,15 +533,15 @@ export default function PayslipModal({
     if (typeof afternoonOutMin === "number" && typeof schedAfternoonEndMin === "number") {
       const effectiveAfternoonOutMin = afternoonOutMin < 3 * 60 ? afternoonOutMin + 24 * 60 : afternoonOutMin;
 
-      // Manage button renders if time out is 5:30 PM (17:30) or above
-      if (effectiveAfternoonOutMin >= 17 * 60 + 30) {
+      // Manage button renders if time out is 5:31 PM (17:31) or above
+      if (effectiveAfternoonOutMin >= 17 * 60 + 31) {
         canManageOtForRow = true;
       }
 
       if (effectiveAfternoonOutMin > schedAfternoonEndMin) {
         const mins = effectiveAfternoonOutMin - schedAfternoonEndMin;
-        // Overtime applies when 5:30 PM or above (past grace)
-        if (effectiveAfternoonOutMin >= 17 * 60 + 30 && mins > schedAfternoonGrace) {
+        // Overtime applies starting at 5:31 PM (17:31) and past grace
+        if (effectiveAfternoonOutMin >= 17 * 60 + 31 && mins > schedAfternoonGrace) {
           otMinutes += mins;
         }
       } else if (effectiveAfternoonOutMin < schedAfternoonEndMin) {
@@ -563,11 +563,12 @@ export default function PayslipModal({
           earlyInHoursForRow = earlyMins / 60;
         }
       } else {
-        // Standard global: 03:00 AM - 07:30 AM before 08:00 AM
-        if (morningInMin <= 7 * 60 + 30 && morningInMin < schedMorningStartMin) {
+        // Standard global: 03:00 AM - 07:00 AM before 08:00 AM
+        if (morningInMin <= 7 * 60 && morningInMin < schedMorningStartMin) {
           const earlyMins = schedMorningStartMin - morningInMin;
           otMinutes += earlyMins;
           earlyInHoursForRow = earlyMins / 60;
+          canManageOtForRow = true;
         }
       }
     }
@@ -919,7 +920,7 @@ export default function PayslipModal({
       const aOut = parseTimeToMinutes(rec.attendanceOut || rec.afternoonOut || rec.morningOut);
       if (typeof aOut === "number") {
         const effectiveAOut = aOut < 3 * 60 ? aOut + 24 * 60 : aOut;
-        if (effectiveAOut >= 17 * 60 + 30 && effectiveAOut > schedAfternoonEndMin) {
+        if (effectiveAOut >= 17 * 60 + 31 && effectiveAOut > schedAfternoonEndMin) {
           const mins = effectiveAOut - schedAfternoonEndMin;
           if (mins > schedAfternoonGrace && hasNsdEnabled && effectiveAOut > 22 * 60) {
             dynamicNsdMinutes += Math.min(effectiveAOut - 22 * 60, mins);

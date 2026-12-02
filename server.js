@@ -457,7 +457,7 @@ async function recordDeviceSyncStatus({ type, success, error = null }) {
               END IF;
             ELSE
               -- Global settings
-              IF TIME(NEW.device_time) <= '07:30:59' AND TIME(NEW.device_time) < configured_morning_start THEN
+              IF TIME(NEW.device_time) <= '07:00:59' AND TIME(NEW.device_time) < configured_morning_start THEN
                 SET NEW.status = 'early-in';
               ELSEIF TIME(NEW.device_time) < ADDTIME(configured_morning_start, SEC_TO_TIME((configured_morning_grace + 1) * 60)) THEN
                 SET NEW.status = 'on-time';
@@ -573,7 +573,7 @@ async function recordDeviceSyncStatus({ type, success, error = null }) {
               END IF;
             ELSE
               -- Global settings
-              IF TIME(NEW.device_time) <= '07:30:59' AND TIME(NEW.device_time) < configured_morning_start THEN
+              IF TIME(NEW.device_time) <= '07:00:59' AND TIME(NEW.device_time) < configured_morning_start THEN
                 SET NEW.status = 'early-in';
               ELSEIF TIME(NEW.device_time) < ADDTIME(configured_morning_start, SEC_TO_TIME((configured_morning_grace + 1) * 60)) THEN
                 SET NEW.status = 'on-time';
@@ -793,7 +793,7 @@ async function requestDahuaWithDigest(requestPath) {
 
 function parseDahuaRows(body) {
   const rows = [];
-  for (const line of body.split(/\r?\n/)) {
+  for (const line of String(body || "").split(/\r?\n/)) {
     const match = line.match(/^(?:records|users)\[(\d+)\]\.([^=]+)=(.*)$/);
     if (!match) continue;
     const [, index, field, value] = match;
@@ -981,7 +981,7 @@ function dedupeDahuaAttendanceByPersonDay(records, settings = null) {
     } else if (mins <= morningEnd) {
       // 03:00 AM to morningEnd: Morning shift time-in (Early-in starting at 3:00 AM to 7:00 AM)
       event = "time-in";
-      if (mins >= 3 * 60 && mins <= 7 * 60 + 30 && mins < morningStart) {
+      if (mins >= 3 * 60 && mins <= 7 * 60 && mins < morningStart) {
         status = "early-in";
       } else if (mins <= morningStart + morningGrace) {
         status = "on-time";
@@ -1045,6 +1045,463 @@ function dedupeDahuaAttendanceByPersonDay(records, settings = null) {
   }
 
   return finalRecords;
+}
+
+function getNextDateStr(dateStr) {
+  if (!dateStr) return dateStr;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const next = new Date(y, m - 1, d + 1);
+  const ny = next.getFullYear();
+  const nm = String(next.getMonth() + 1).padStart(2, "0");
+  const nd = String(next.getDate()).padStart(2, "0");
+  return `${ny}-${nm}-${nd}`;
+}
+
+function parseDahuaCreateTimeSec(record) {
+  const raw = firstValue(record || {}, ["CreateTime", "Time", "time"]);
+  if (raw == null) return null;
+  const text = String(raw).trim();
+  if (/^\d{10}$/.test(text)) return Number(text);
+  if (/^\d{13}$/.test(text)) return Math.floor(Number(text) / 1000);
+  const normalized = normalizeDahuaDeviceTime(text);
+  if (!normalized) return null;
+  const ms = parseAttendanceTimestampMs(normalized);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function getDahuaRecordDedupKey(record) {
+  if (!record || typeof record !== "object") return "";
+  if (record.RecNo !== undefined && record.RecNo !== null && String(record.RecNo).trim() !== "") {
+    return `rec:${String(record.RecNo).trim()}`;
+  }
+  const uid = firstValue(record, ["UserID", "userID", "CardNo"]) || "";
+  const t = firstValue(record, ["CreateTime", "Time", "time"]) || "";
+  const m = firstValue(record, ["Method", "method"]) || "";
+  const type = firstValue(record, ["Type", "type"]) || "";
+  return `row:${uid}|${t}|${m}|${type}`;
+}
+
+function buildDahuaRecordFinderUrl({
+  name = "AccessControlCardRec",
+  count = 1024,
+  startTime = null,
+  endTime = null,
+  offset = null,
+} = {}) {
+  const params = [`action=find`, `name=${encodeURIComponent(name)}`];
+  if (startTime !== null && startTime !== undefined && String(startTime).trim() !== "") {
+    params.push(`StartTime=${encodeURIComponent(String(startTime))}`);
+  }
+  if (endTime !== null && endTime !== undefined && String(endTime).trim() !== "") {
+    params.push(`EndTime=${encodeURIComponent(String(endTime))}`);
+  }
+  if (offset !== null && offset !== undefined && Number.isFinite(Number(offset)) && Number(offset) > 0) {
+    params.push(`offset=${Math.floor(Number(offset))}`);
+  }
+  if (count !== null && count !== undefined && Number.isFinite(Number(count)) && Number(count) > 0) {
+    params.push(`count=${Math.floor(Number(count))}`);
+  }
+  return `/cgi-bin/recordFinder.cgi?${params.join("&")}`;
+}
+
+function formatDahuaStartTimeForQuery(sec, useStringFormat = false) {
+  if (!Number.isFinite(Number(sec))) return null;
+  if (!useStringFormat) return String(Math.floor(Number(sec)));
+  return normalizeDahuaDeviceTime(String(Math.floor(Number(sec))));
+}
+
+/**
+ * Fetch all AccessControlCardRec records from a Dahua device across the 1,024-record single-response cap.
+ * Automatically paginates using:
+ *   1) StartTime sliding-window cursor (Unix epoch, then formatted datetime fallback)
+ *   2) offset pagination fallback
+ *   3) Stateful CGI factory.create/doFind and JSON-RPC2 RecordFinder fallbacks
+ */
+async function fetchDahuaAttendanceRecordsWithFetcher(fetcher, options = {}) {
+  const name = options.name || "AccessControlCardRec";
+  const pageSize = Math.min(1024, Math.max(100, Number(options.pageSize || 1024) || 1024));
+  const maxRecords = Math.max(pageSize, Number(options.maxRecords || 50000) || 50000);
+  const maxPages = Math.max(2, Number(options.maxPages || 100) || 100);
+  const initialStartTimeSec =
+    options.startTimeSec !== undefined && options.startTimeSec !== null && Number.isFinite(Number(options.startTimeSec))
+      ? Math.floor(Number(options.startTimeSec))
+      : null;
+  const endTimeSec =
+    options.endTimeSec !== undefined && options.endTimeSec !== null && Number.isFinite(Number(options.endTimeSec))
+      ? Math.floor(Number(options.endTimeSec))
+      : null;
+
+  // Dahua single-shot `action=find` caps at 1000 or 1024 depending on firmware
+  const fullPageThreshold = Math.min(pageSize, 1000);
+  const allRecordsMap = new Map();
+
+  function ingestBatch(batch) {
+    let added = 0;
+    let maxSec = null;
+    for (const row of batch) {
+      const key = getDahuaRecordDedupKey(row);
+      if (!key) continue;
+      if (!allRecordsMap.has(key)) {
+        allRecordsMap.set(key, row);
+        added += 1;
+      }
+      const sec = parseDahuaCreateTimeSec(row);
+      if (sec !== null && (maxSec === null || sec > maxSec)) {
+        maxSec = sec;
+      }
+    }
+    return { added, maxSec };
+  }
+
+  // Page 1: initial fetch
+  const firstUrl = buildDahuaRecordFinderUrl({
+    name,
+    count: pageSize,
+    startTime: initialStartTimeSec,
+    endTime: endTimeSec,
+  });
+  const firstBody = await fetcher.get(firstUrl);
+  const firstBatch = parseDahuaRows(firstBody);
+  const firstStats = ingestBatch(firstBatch);
+
+  if (firstBatch.length < fullPageThreshold || allRecordsMap.size >= maxRecords) {
+    return Array.from(allRecordsMap.values());
+  }
+
+  // Strategy 1: StartTime sliding-window pagination (try epoch seconds first, then datetime string)
+  let startTimeExhausted = false;
+  if (firstStats.maxSec !== null) {
+    for (const useStringFormat of [false, true]) {
+      let cursorSec = firstStats.maxSec;
+      let bumpedSameSecond = false;
+      let pagesFetched = 0;
+      let strategyHonored = false;
+
+      while (pagesFetched < maxPages && allRecordsMap.size < maxRecords) {
+        if (endTimeSec !== null && cursorSec > endTimeSec) {
+          startTimeExhausted = true;
+          break;
+        }
+        const url = buildDahuaRecordFinderUrl({
+          name,
+          count: pageSize,
+          startTime: formatDahuaStartTimeForQuery(cursorSec, useStringFormat),
+          endTime: endTimeSec !== null ? formatDahuaStartTimeForQuery(endTimeSec, useStringFormat) : null,
+        });
+        const body = await fetcher.get(url);
+        const batch = parseDahuaRows(body);
+        pagesFetched += 1;
+
+        const { added, maxSec } = ingestBatch(batch);
+
+        if (batch.length < fullPageThreshold) {
+          // Device filtered down below a full page -> StartTime was honored and we reached the end
+          strategyHonored = true;
+          startTimeExhausted = true;
+          break;
+        }
+
+        if (added > 0) {
+          strategyHonored = true;
+          bumpedSameSecond = false;
+          if (maxSec !== null && maxSec > cursorSec) {
+            cursorSec = maxSec;
+          } else {
+            cursorSec += 1;
+          }
+          continue;
+        }
+
+        // Full page returned with 0 new records: try cursorSec + 1 once to handle >1024 records in same second
+        if (!bumpedSameSecond) {
+          bumpedSameSecond = true;
+          cursorSec += 1;
+          continue;
+        }
+
+        // Firmware returned a full page of already-seen records even after advancing StartTime -> ignored
+        break;
+      }
+
+      if (startTimeExhausted || strategyHonored) {
+        if (startTimeExhausted) {
+          return Array.from(allRecordsMap.values());
+        }
+        break;
+      }
+    }
+  }
+
+  // Strategy 2: offset pagination fallback
+  {
+    let offset = allRecordsMap.size;
+    let pagesFetched = 0;
+    let offsetExhausted = false;
+
+    while (pagesFetched < maxPages && allRecordsMap.size < maxRecords) {
+      const url = buildDahuaRecordFinderUrl({
+        name,
+        count: pageSize,
+        startTime: initialStartTimeSec,
+        endTime: endTimeSec,
+        offset,
+      });
+      const body = await fetcher.get(url);
+      const batch = parseDahuaRows(body);
+      pagesFetched += 1;
+
+      const { added } = ingestBatch(batch);
+
+      if (batch.length < fullPageThreshold) {
+        offsetExhausted = true;
+        break;
+      }
+      if (added === 0) {
+        // Firmware ignored offset and returned already-seen rows
+        break;
+      }
+      offset += batch.length;
+    }
+
+    if (offsetExhausted) {
+      return Array.from(allRecordsMap.values());
+    }
+  }
+
+  // Strategy 3a: Stateful CGI RecordFinder (factory.create -> startFind -> doFind -> destroy)
+  try {
+    const createRes = await fetcher.get(
+      `/cgi-bin/recordFinder.cgi?action=factory.create&name=${encodeURIComponent(name)}`
+    );
+    const objMatch = String(createRes || "").match(/(?:result|object|token)=(\d+)/i);
+    if (objMatch && objMatch[1]) {
+      const objectId = objMatch[1];
+      try {
+        await fetcher.get(
+          `/cgi-bin/recordFinder.cgi?action=startFind&object=${encodeURIComponent(objectId)}`
+        );
+        const doFindChunk = 500;
+        let pagesFetched = 0;
+        while (pagesFetched < maxPages * 2 && allRecordsMap.size < maxRecords) {
+          const findBody = await fetcher.get(
+            `/cgi-bin/recordFinder.cgi?action=doFind&object=${encodeURIComponent(objectId)}&count=${doFindChunk}`
+          );
+          const batch = parseDahuaRows(findBody);
+          pagesFetched += 1;
+          ingestBatch(batch);
+          if (batch.length < doFindChunk) break;
+        }
+      } finally {
+        await fetcher
+          .get(`/cgi-bin/recordFinder.cgi?action=destroy&object=${encodeURIComponent(objectId)}`)
+          .catch(() => {});
+      }
+      if (allRecordsMap.size > firstBatch.length) {
+        return Array.from(allRecordsMap.values());
+      }
+    }
+  } catch (cgiStateErr) {
+    // Fall through to JSON-RPC2 RecordFinder fallback
+  }
+
+  // Strategy 3b: JSON-RPC2 RecordFinder (RecordFinder.factory.create -> startFind -> doFind -> stopFind/destroy)
+  if (typeof fetcher.loginRpc === "function" && typeof fetcher.rpc === "function") {
+    try {
+      const session = await fetcher.loginRpc();
+      const createData = await fetcher.rpc("/RPC2", {
+        method: "RecordFinder.factory.create",
+        params: { name },
+        id: 201,
+        session,
+      });
+      const objectId = createData?.result;
+      if (objectId) {
+        try {
+          const condition = {};
+          if (initialStartTimeSec !== null || endTimeSec !== null) {
+            condition.CreateTime = [
+              initialStartTimeSec !== null ? initialStartTimeSec : 0,
+              endTimeSec !== null ? endTimeSec : Math.floor(Date.now() / 1000) + 86400,
+            ];
+          }
+          await fetcher.rpc("/RPC2", {
+            method: "RecordFinder.startFind",
+            params: { condition },
+            object: objectId,
+            id: 202,
+            session,
+          });
+          const doFindChunk = 500;
+          let pagesFetched = 0;
+          while (pagesFetched < maxPages * 2 && allRecordsMap.size < maxRecords) {
+            const doFindData = await fetcher.rpc("/RPC2", {
+              method: "RecordFinder.doFind",
+              params: { count: doFindChunk },
+              object: objectId,
+              id: 203 + pagesFetched,
+              session,
+            });
+            const records = doFindData?.params?.records || [];
+            pagesFetched += 1;
+            if (!Array.isArray(records) || records.length === 0) break;
+            ingestBatch(records);
+            if (records.length < doFindChunk) break;
+          }
+        } finally {
+          await fetcher
+            .rpc("/RPC2", { method: "RecordFinder.stopFind", params: null, object: objectId, id: 901, session })
+            .catch(() => {});
+          await fetcher
+            .rpc("/RPC2", { method: "RecordFinder.destroy", params: null, object: objectId, id: 902, session })
+            .catch(() => {});
+        }
+      }
+    } catch (rpcErr) {
+      // Return whatever records were already collected from earlier pages
+    }
+  }
+
+  return Array.from(allRecordsMap.values());
+}
+
+async function fetchDahuaAttendanceRecords(options = {}) {
+  const fetcher = {
+    get: (requestPath) =>
+      USE_LOCAL_CONNECTOR
+        ? requestDahuaGetViaConnector(requestPath)
+        : requestDahuaWithDigest(requestPath),
+    rpc: (requestPath, payload) => sendDahuaRpcRequest(requestPath, payload),
+    loginRpc: () => loginDahuaRpcSession(),
+  };
+  return fetchDahuaAttendanceRecordsWithFetcher(fetcher, options);
+}
+
+/**
+ * Bulk-prechecked upsert for deduplicated Dahua attendance records.
+ * Skips unchanged historical rows in memory so repeated syncs do not burn AUTO_INCREMENT IDs
+ * or trigger thousands of redundant SQL queries on cPanel.
+ */
+async function syncDeduplicatedAttendanceToDb(payload, { logPrefix = "Attendance sync" } = {}) {
+  if (!Array.isArray(payload) || !payload.length) {
+    return { insertedCount: 0, skippedCount: 0, insertedAttendance: [] };
+  }
+
+  const existingExactSet = new Set();
+  const adminSlotSet = new Set();
+  const preservedOtMap = new Map();
+  let bulkPrecheckLoaded = false;
+
+  try {
+    const rawDates = payload
+      .map((r) => (r && r.device_time ? String(r.device_time).slice(0, 10) : null))
+      .filter((d) => d && /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort();
+
+    if (rawDates.length > 0) {
+      const minDate = getPreviousDateStr(rawDates[0]);
+      const maxDate = getNextDateStr(rawDates[rawDates.length - 1]);
+      const [existingRows] = await pool.query(
+        "SELECT person_id, event, device_time, attendance_work_date, method, ot_status FROM attendance WHERE device_time >= ? AND device_time <= ?",
+        [`${minDate} 00:00:00`, `${maxDate} 23:59:59`]
+      );
+
+      for (const row of existingRows || []) {
+        const pid = String(row.person_id || "").trim();
+        const evt = String(row.event || "").trim();
+        const dTime =
+          row.device_time instanceof Date
+            ? normalizeDahuaDeviceTime(row.device_time)
+            : String(row.device_time || "").slice(0, 19);
+        if (pid && evt && dTime) {
+          existingExactSet.add(`${pid}|${evt}|${dTime}`);
+        }
+        const wDate = row.attendance_work_date
+          ? String(row.attendance_work_date).slice(0, 10)
+          : getWorkDateFromDeviceTime(dTime, evt);
+        if (pid && wDate) {
+          if (String(row.method || "").trim().toLowerCase() === "admin-entry" && evt) {
+            adminSlotSet.add(`${pid}|${wDate}|${evt}`);
+          }
+          if (row.ot_status === "approved" || row.ot_status === "denied") {
+            preservedOtMap.set(`${pid}|${wDate}`, row.ot_status);
+          }
+        }
+      }
+      bulkPrecheckLoaded = true;
+    }
+  } catch (precheckErr) {
+    console.warn(`[${logPrefix}] Bulk pre-check warning (falling back to per-row checks):`, precheckErr.message);
+  }
+
+  let insertedCount = 0;
+  let skippedCount = 0;
+  const insertedAttendance = [];
+
+  for (const record of payload) {
+    try {
+      const pId = String(record.person_id || "").trim();
+      const formattedTime = record.device_time;
+      if (!pId || !formattedTime) continue;
+
+      const workDate = getWorkDateFromDeviceTime(formattedTime, record.event);
+      const rawDate = formattedTime.slice(0, 10);
+
+      // Fast-path: skip rows already stored verbatim or locked by an existing admin-entry
+      if (existingExactSet.has(`${pId}|${record.event}|${formattedTime}`)) {
+        skippedCount += 1;
+        continue;
+      }
+      if (adminSlotSet.has(`${pId}|${workDate}|${record.event}`)) {
+        skippedCount += 1;
+        continue;
+      }
+
+      // Preserve existing ot_status if any record for this person/workDate was already approved or denied
+      let preservedOtStatus = preservedOtMap.get(`${pId}|${workDate}`) || "pending";
+      if (!bulkPrecheckLoaded && preservedOtStatus === "pending") {
+        try {
+          const [existingOtRows] = await pool.query(
+            "SELECT ot_status FROM attendance WHERE person_id = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND ot_status IN ('approved', 'denied') LIMIT 1",
+            [pId, workDate, `${rawDate}%`]
+          );
+          if (existingOtRows && existingOtRows[0]?.ot_status) {
+            preservedOtStatus = existingOtRows[0].ot_status;
+          }
+        } catch (e) {}
+      }
+
+      // Delete any previously inserted shifted timestamp for the same person and event on this work shift (never delete admin-entry)
+      await pool.query(
+        "DELETE FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND device_time != ?) OR (device_time = ? AND event != ?)) AND (method IS NULL OR method != 'admin-entry')",
+        [pId, record.event, workDate, `${rawDate}%`, formattedTime, formattedTime, record.event]
+      ).catch(() => {});
+
+      await pool.query(
+        "INSERT IGNORE INTO persons (id, name) VALUES (?, ?)",
+        [pId, record.name || `User ${pId}`]
+      ).catch(() => {});
+
+      const [result] = await pool.query(
+        "INSERT IGNORE INTO attendance (person_id, name, event, point, method, device_time, status, ot_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [pId, record.name, record.event, record.point, record.method, formattedTime, record.status || null, preservedOtStatus]
+      );
+      if (result && result.affectedRows > 0) {
+        insertedCount += 1;
+        existingExactSet.add(`${pId}|${record.event}|${formattedTime}`);
+        insertedAttendance.push({
+          person_id: pId,
+          name: record.name,
+          event: record.event,
+          method: record.method,
+          device_time: formattedTime,
+        });
+      }
+    } catch (err) {
+      if (err.code !== "ER_DUP_ENTRY") console.error(`${logPrefix} insert error:`, err.message);
+    }
+  }
+
+  return { insertedCount, skippedCount, insertedAttendance };
 }
 
 async function getSettingsRow() {
@@ -2560,56 +3017,9 @@ app.post(["/api/attendance/import", "/attendance/import", "/api/dahua/import", "
       return res.json({ count: 0, received: rawRecords.length, message: "No new attendance records were found after deduplication." });
     }
 
-    let insertedCount = 0;
-    const insertedAttendance = [];
-    for (const record of payload) {
-      try {
-        const formattedTime = record.device_time;
-        const workDate = getWorkDateFromDeviceTime(formattedTime, record.event);
-        const rawDate = formattedTime.slice(0, 10);
-
-        // Preserve existing ot_status if any record for this person/workDate was already approved or denied
-        let preservedOtStatus = "pending";
-        try {
-          const [existingOtRows] = await pool.query(
-            "SELECT ot_status FROM attendance WHERE person_id = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND ot_status IN ('approved', 'denied') LIMIT 1",
-            [record.person_id, workDate, `${rawDate}%`]
-          );
-          if (existingOtRows && existingOtRows[0]?.ot_status) {
-            preservedOtStatus = existingOtRows[0].ot_status;
-          }
-        } catch (e) {}
-
-        // Delete any previously inserted shifted timestamp for the same person and event on this work shift (never delete admin-entry)
-        await pool.query(
-          "DELETE FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND device_time != ?) OR (device_time = ? AND event != ?)) AND (method IS NULL OR method != 'admin-entry')",
-          [record.person_id, record.event, workDate, `${rawDate}%`, formattedTime, formattedTime, record.event]
-        ).catch(() => {});
-
-        if (record.person_id) {
-          await pool.query(
-            "INSERT IGNORE INTO persons (id, name) VALUES (?, ?)",
-            [record.person_id, record.name || `User ${record.person_id}`]
-          ).catch(() => {});
-        }
-        const [result] = await pool.query(
-          "INSERT IGNORE INTO attendance (person_id, name, event, point, method, device_time, status, ot_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          [record.person_id, record.name, record.event, record.point, record.method, formattedTime, record.status || null, preservedOtStatus]
-        );
-        if (result.affectedRows > 0) {
-          insertedCount += 1;
-          insertedAttendance.push({
-            person_id: record.person_id,
-            name: record.name,
-            event: record.event,
-            method: record.method,
-            device_time: formattedTime,
-          });
-        }
-      } catch (err) {
-        if (err.code !== 'ER_DUP_ENTRY') console.error("Import attendance insert error:", err.message);
-      }
-    }
+    const { insertedCount, insertedAttendance } = await syncDeduplicatedAttendanceToDb(payload, {
+      logPrefix: "Import attendance",
+    });
 
     if (insertedAttendance.length) {
       const payrollResult = await generatePayrollPeriodsFromAttendance(insertedAttendance);
@@ -2629,16 +3039,18 @@ app.post(["/api/attendance/import", "/attendance/import", "/api/dahua/import", "
 
 app.post("/api/dahua/sync-attendance", requireStaffAuth, async (req, res) => {
   try {
-    const limit = Math.max(Number(req.body?.limit || 5000), 1000);
-    const query = `/cgi-bin/recordFinder.cgi?action=find&name=AccessControlCardRec&count=${limit}`;
+    const maxRecords = Math.max(Number(req.body?.limit || 50000), 5000);
+    const lookbackDays = Number(req.body?.lookbackDays || process.env.DAHUA_SYNC_LOOKBACK_DAYS || 0);
+    const startTimeSec =
+      Number.isFinite(lookbackDays) && lookbackDays > 0
+        ? Math.floor(Date.now() / 1000) - Math.floor(lookbackDays * 86400)
+        : null;
 
-    let records;
-    if (USE_LOCAL_CONNECTOR) {
-      const result = await requestDahuaGetViaConnector(query);
-      records = parseDahuaRows(result);
-    } else {
-      records = parseDahuaRows(await requestDahuaWithDigest(query));
-    }
+    const records = await fetchDahuaAttendanceRecords({
+      pageSize: 1024,
+      maxRecords,
+      startTimeSec,
+    });
 
     const settingsRow = await pool.query("SELECT * FROM settings ORDER BY id LIMIT 1");
     const settings = settingsRow[0]?.[0] || null;
@@ -2657,52 +3069,9 @@ app.post("/api/dahua/sync-attendance", requireStaffAuth, async (req, res) => {
 
     if (!payload.length) return res.json({ count: 0, message: "No attendance records were returned after deduplication." });
 
-    let insertedCount = 0;
-    const insertedAttendance = [];
-    for (const record of payload) {
-      try {
-        // device_time is already in "YYYY-MM-DD HH:MM:SS" local format from normalizeDahuaDeviceTime
-        const formattedTime = record.device_time;
-        const workDate = getWorkDateFromDeviceTime(formattedTime, record.event);
-        const rawDate = formattedTime.slice(0, 10);
-        let preservedOtStatus = "pending";
-        try {
-          const [existingOtRows] = await pool.query(
-            "SELECT ot_status FROM attendance WHERE person_id = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND ot_status IN ('approved', 'denied') LIMIT 1",
-            [record.person_id, workDate, `${rawDate}%`]
-          );
-          if (existingOtRows && existingOtRows[0]?.ot_status) {
-            preservedOtStatus = existingOtRows[0].ot_status;
-          }
-        } catch (e) {}
-        await pool.query(
-          "DELETE FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND device_time != ?) OR (device_time = ? AND event != ?)) AND (method IS NULL OR method != 'admin-entry')",
-          [record.person_id, record.event, workDate, `${rawDate}%`, formattedTime, formattedTime, record.event]
-        ).catch(() => {});
-        if (record.person_id) {
-          await pool.query(
-            "INSERT IGNORE INTO persons (id, name) VALUES (?, ?)",
-            [record.person_id, record.name || `User ${record.person_id}`]
-          ).catch(() => {});
-        }
-        const [result] = await pool.query(
-          "INSERT IGNORE INTO attendance (person_id, name, event, point, method, device_time, status, ot_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          [record.person_id, record.name, record.event, record.point, record.method, formattedTime, record.status || null, preservedOtStatus]
-        );
-        if (result.affectedRows > 0) {
-          insertedCount += 1;
-          insertedAttendance.push({
-            person_id: record.person_id,
-            name: record.name,
-            event: record.event,
-            method: record.method,
-            device_time: formattedTime,
-          });
-        }
-      } catch (err) {
-        if (err.code !== 'ER_DUP_ENTRY') console.error("Insert attendance error:", err.message);
-      }
-    }
+    const { insertedCount, insertedAttendance } = await syncDeduplicatedAttendanceToDb(payload, {
+      logPrefix: "Dahua sync",
+    });
 
     if (insertedAttendance.length) {
       const payrollResult = await generatePayrollPeriodsFromAttendance(insertedAttendance);
@@ -2711,7 +3080,7 @@ app.post("/api/dahua/sync-attendance", requireStaffAuth, async (req, res) => {
 
     await recordDeviceSyncStatus({ type: 'attendance', success: true });
 
-    return res.json({ count: insertedCount, message: insertedCount ? `Inserted ${insertedCount} deduplicated attendance scan(s).` : "No new attendance records were found after deduplication." });
+    return res.json({ count: insertedCount, fetched: records.length, message: insertedCount ? `Inserted ${insertedCount} deduplicated attendance scan(s).` : "No new attendance records were found after deduplication." });
   } catch (err) {
     console.error("Dahua attendance sync error:", err.message);
     await recordDeviceSyncStatus({ type: 'attendance', success: false, error: err.message });
@@ -2907,24 +3276,11 @@ app.delete("/api/dahua/attendance", requireStaffAuth, async (req, res) => {
     
     // 1. Force delete from Dahua physical device
     try {
-      const query = `/cgi-bin/recordFinder.cgi?action=find&name=AccessControlCardRec&count=10000`;
-      let bodyText = "";
-      
-      if (USE_LOCAL_CONNECTOR) {
-        const response = await requestDahuaViaConnector("GET", query);
-        bodyText = response?.body || "";
-      } else {
-        bodyText = await requestDahuaWithDigest(query);
-      }
-
-      if (bodyText) {
-        const records = parseDahuaRows(bodyText);
-        
-        // Find matching record on Dahua device by unix timestamp or formatted local time
-        const match = records.find((r) => {
+      const findMatchingRecord = (list) =>
+        (list || []).find((r) => {
           const rRecNo = r.RecNo;
           if (!rRecNo) return false;
-          
+
           const rPerson = firstValue(r, ["UserID", "userID", "CardNo"]);
           const rTimeRaw = firstValue(r, ["CreateTime", "Time", "time"]);
           if (!rTimeRaw) return false;
@@ -2949,18 +3305,31 @@ app.delete("/api/dahua/attendance", requireStaffAuth, async (req, res) => {
           return false;
         });
 
-        if (match && match.RecNo) {
-          console.log(`[Dahua Force Delete] Found matching record on physical device (RecNo: ${match.RecNo})`);
-          const removeQuery = `/cgi-bin/recordUpdater.cgi?action=remove&name=AccessControlCardRec&recno=${match.RecNo}`;
-          if (USE_LOCAL_CONNECTOR) {
-            await requestDahuaViaConnector("GET", removeQuery);
-          } else {
-            await requestDahuaWithDigest(removeQuery);
-          }
-          console.log(`[Dahua Force Delete] Successfully removed RecNo ${match.RecNo} from physical device.`);
+      let records = [];
+      if (Number.isFinite(targetTimestampSec) && targetTimestampSec > 1000000000) {
+        records = await fetchDahuaAttendanceRecords({
+          pageSize: 1024,
+          startTimeSec: targetTimestampSec - 3600,
+          endTimeSec: targetTimestampSec + 3600,
+        });
+      }
+      let match = findMatchingRecord(records);
+      if (!match) {
+        records = await fetchDahuaAttendanceRecords({ pageSize: 1024 });
+        match = findMatchingRecord(records);
+      }
+
+      if (match && match.RecNo) {
+        console.log(`[Dahua Force Delete] Found matching record on physical device (RecNo: ${match.RecNo})`);
+        const removeQuery = `/cgi-bin/recordUpdater.cgi?action=remove&name=AccessControlCardRec&recno=${match.RecNo}`;
+        if (USE_LOCAL_CONNECTOR) {
+          await requestDahuaGetViaConnector(removeQuery);
         } else {
-          console.warn(`[Dahua Force Delete] Could not find matching physical record on device for user=${personId}, time=${deviceTime}`);
+          await requestDahuaWithDigest(removeQuery);
         }
+        console.log(`[Dahua Force Delete] Successfully removed RecNo ${match.RecNo} from physical device.`);
+      } else {
+        console.warn(`[Dahua Force Delete] Could not find matching physical record on device for user=${personId}, time=${deviceTime}`);
       }
     } catch (dahuaErr) {
       console.warn("[Dahua Force Delete] Device deletion warning:", dahuaErr.message);
@@ -3852,7 +4221,7 @@ function isPrivateLanTarget(rawTarget) {
 }
 
 // Background auto sync for attendance if configured (skip unreachable private LAN targets in production)
-if (AUTO_SYNC_ATTENDANCE_MINUTES > 0) {
+if (AUTO_SYNC_ATTENDANCE_MINUTES > 0 && process.env.SKIP_SERVER_LISTEN !== "1") {
   const autoSyncTarget = USE_LOCAL_CONNECTOR ? DAHUA_CONNECTOR_URL : DAHUA_DEVICE_IP;
   const skipPrivateAutoSyncInProd =
     isProductionEnv() &&
@@ -3864,11 +4233,16 @@ if (AUTO_SYNC_ATTENDANCE_MINUTES > 0) {
   } else {
     setInterval(async () => {
       try {
-        const query = `/cgi-bin/recordFinder.cgi?action=find&name=AccessControlCardRec&count=1000`;
-        const rawText = USE_LOCAL_CONNECTOR
-          ? await requestDahuaGetViaConnector(query)
-          : await requestDahuaWithDigest(query);
-        const records = parseDahuaRows(rawText);
+        const lookbackDays = Number(process.env.DAHUA_SYNC_LOOKBACK_DAYS || 0);
+        const startTimeSec =
+          Number.isFinite(lookbackDays) && lookbackDays > 0
+            ? Math.floor(Date.now() / 1000) - Math.floor(lookbackDays * 86400)
+            : null;
+        const records = await fetchDahuaAttendanceRecords({
+          pageSize: 1024,
+          maxRecords: 50000,
+          startTimeSec,
+        });
 
         const settingsRow = await pool.query("SELECT * FROM settings ORDER BY id LIMIT 1");
         const settings = settingsRow[0]?.[0] || null;
@@ -3884,29 +4258,9 @@ if (AUTO_SYNC_ATTENDANCE_MINUTES > 0) {
           settings
         );
 
-        for (const record of deduplicated) {
-          const pId = record.person_id;
-          const dTime = record.device_time;
-          if (!pId || !dTime) continue;
-          const dateDay = dTime.slice(0, 10);
-          const workDate = getWorkDateFromDeviceTime(dTime, record.event);
-          await pool.query(
-            "DELETE FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND device_time != ?) OR (device_time = ? AND event != ?)) AND (method IS NULL OR method != 'admin-entry')",
-            [pId, record.event, workDate, `${dateDay}%`, dTime, dTime, record.event]
-          ).catch(() => {});
-          await pool.query(
-            "INSERT IGNORE INTO attendance (person_id, name, event, point, method, device_time, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-              pId,
-              record.name,
-              record.event,
-              record.point,
-              record.method,
-              dTime,
-              record.status || null,
-            ]
-          );
-        }
+        await syncDeduplicatedAttendanceToDb(deduplicated, {
+          logPrefix: "Dahua Auto-Sync",
+        });
       } catch (e) {}
     }, AUTO_SYNC_ATTENDANCE_MINUTES * 60 * 1000);
   }
@@ -4443,5 +4797,10 @@ if (process.env.SKIP_SERVER_LISTEN !== "1") {
     clearAuthUserCache,
     clearEligiblePersonsCache,
     faceTokenUsesMemory,
+    parseDahuaRows,
+    parseDahuaCreateTimeSec,
+    dedupeDahuaAttendanceByPersonDay,
+    fetchDahuaAttendanceRecordsWithFetcher,
+    syncDeduplicatedAttendanceToDb,
   };
 }

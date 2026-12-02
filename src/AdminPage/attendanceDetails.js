@@ -94,7 +94,7 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
     if (onTimeUntil) {
       return mins >= 3 * 60 && mins < startMins;
     }
-    return mins >= 3 * 60 && mins <= 7 * 60 + 30 && mins < startMins;
+    return mins >= 3 * 60 && mins <= 7 * 60 && mins < startMins;
   }
 
   function isLate(dt, session) {
@@ -160,7 +160,7 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
         // Morning punch (3:00 AM to 11:59 AM)
         if (!morningIn && !isExplicitTimeOut) {
           morningIn = timeStr;
-          if (r.status === "late" || isLate(r.dt, "morning")) {
+          if (isLate(r.dt, "morning")) {
             morningInStatus = "late";
             lateCount++;
             const minutesLate = getMinutesLate(r.dt, "morning");
@@ -170,7 +170,7 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
               status: "late",
               minutesLate,
             });
-          } else if (r.status === "early-in" || isEarlyIn(r.dt)) {
+          } else if (isEarlyIn(r.dt)) {
             morningInStatus = "early-in";
           } else {
             morningInStatus = "on-time";
@@ -249,8 +249,13 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
 
     if (checkinTime) {
       const inTotal = parseTimeToMinutes(checkinTime);
-      // Early in OT: 03:00 AM to 07:00 AM only
-      if (inTotal >= 3 * 60 && inTotal <= 7 * 60 + 30 && inTotal < startTotal) {
+      // Early in OT: 03:00 AM to 07:00 AM only (custom on-time windows like UTILITY 07:00-08:00 excluded)
+      if (onTimeUntil) {
+        const deptStart = parseTimeToMinutes(morningStart) || 420;
+        if (inTotal >= 3 * 60 && inTotal < deptStart - 30) {
+          dayOtMinutes += deptStart - inTotal;
+        }
+      } else if (inTotal >= 3 * 60 && inTotal <= 7 * 60 && inTotal < startTotal) {
         dayOtMinutes += startTotal - inTotal;
       }
     }
@@ -261,7 +266,7 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
       if (outTotal < 3 * 60) {
         outTotal += 24 * 60;
       }
-      if (outTotal > endTotal) {
+      if (outTotal >= 17 * 60 + 31 && outTotal > endTotal) {
         const afterMins = outTotal - endTotal;
         if (afterMins > afternoonGrace) {
           dayOtMinutes += afterMins;

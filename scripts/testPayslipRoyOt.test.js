@@ -75,15 +75,15 @@ function createComputeRowOt(person, settings, departmentRates) {
     if (typeof afternoonOutMin === "number" && typeof schedAfternoonEndMin === "number") {
       const effectiveAfternoonOutMin = afternoonOutMin < 3 * 60 ? afternoonOutMin + 24 * 60 : afternoonOutMin;
 
-      // Manage button renders if time out is 5:30 PM (17:30) or above
-      if (effectiveAfternoonOutMin >= 17 * 60 + 30) {
+      // Manage button renders if time out is 5:31 PM (17:31) or above
+      if (effectiveAfternoonOutMin >= 17 * 60 + 31) {
         canManageOtForRow = true;
       }
 
       if (effectiveAfternoonOutMin > schedAfternoonEndMin) {
         const mins = effectiveAfternoonOutMin - schedAfternoonEndMin;
-        // Overtime applies when 5:30 PM or above (past grace)
-        if (effectiveAfternoonOutMin >= 17 * 60 + 30 && mins > schedAfternoonGrace) {
+        // Overtime applies starting at 5:31 PM (17:31) and past grace
+        if (effectiveAfternoonOutMin >= 17 * 60 + 31 && mins > schedAfternoonGrace) {
           otMinutes += mins;
         }
       } else if (effectiveAfternoonOutMin < schedAfternoonEndMin) {
@@ -103,10 +103,11 @@ function createComputeRowOt(person, settings, departmentRates) {
           earlyInHoursForRow = earlyMins / 60;
         }
       } else {
-        if (morningInMin <= 7 * 60 + 30 && morningInMin < schedMorningStartMin) {
+        if (morningInMin <= 7 * 60 && morningInMin < schedMorningStartMin) {
           const earlyMins = schedMorningStartMin - morningInMin;
           otMinutes += earlyMins;
           earlyInHoursForRow = earlyMins / 60;
+          canManageOtForRow = true;
         }
       }
     }
@@ -178,3 +179,41 @@ testRows.forEach((row) => {
 });
 
 console.log("\nALL 10 PAYSLIP ROWS PASSED VERIFICATION PERFECTLY! ✓✓✓");
+
+// Standard (non-UTILITY) department early-in OT verification: 03:00 AM - 07:00 AM only
+const techEmployee = { id: 1, name: "Paul Bert", department: "IT-TECHNICAL", daily_rate: 600 };
+const computeStandardRowOt = createComputeRowOt(techEmployee, settings, departmentRates);
+
+const standardTestRows = [
+  { date: "2026-11-01", morningIn: "03:00", afternoonOut: "17:00", expectedOtMins: 300, expectedCanManage: true },
+  { date: "2026-11-02", morningIn: "06:30", afternoonOut: "17:00", expectedOtMins: 90,  expectedCanManage: true },
+  { date: "2026-11-03", morningIn: "07:00", afternoonOut: "17:00", expectedOtMins: 60,  expectedCanManage: true },
+  { date: "2026-11-04", morningIn: "07:01", afternoonOut: "17:00", expectedOtMins: 0,   expectedCanManage: false },
+  { date: "2026-11-05", morningIn: "07:30", afternoonOut: "17:00", expectedOtMins: 0,   expectedCanManage: false },
+  { date: "2026-11-06", morningIn: "08:00", afternoonOut: "17:00", expectedOtMins: 0,   expectedCanManage: false },
+  { date: "2026-11-07", morningIn: "07:30", afternoonOut: "17:30", expectedOtMins: 0,   expectedCanManage: false },
+  { date: "2026-11-08", morningIn: "07:30", afternoonOut: "17:31", expectedOtMins: 31,  expectedCanManage: true },
+  { date: "2026-11-09", morningIn: "07:30", afternoonOut: "18:00", expectedOtMins: 60,  expectedCanManage: true },
+];
+
+console.log("\n=== Testing Standard Department Early-In OT (03:00 AM - 07:00 AM) ===");
+standardTestRows.forEach((row) => {
+  const result = computeStandardRowOt(row);
+  console.log(
+    `Date: ${row.date} | In: ${row.morningIn} | Out: ${row.afternoonOut} -> ` +
+    `OT: ${result.otMinutes}m (${result.recOtHours.toFixed(2)}h) | ` +
+    `EarlyIn: ${result.earlyInHoursForRow.toFixed(2)}h | CanManage: ${result.canManageOtForRow}`
+  );
+  assert.strictEqual(
+    result.otMinutes,
+    row.expectedOtMins,
+    `Standard row ${row.date}: Expected ${row.expectedOtMins}m OT, got ${result.otMinutes}m`
+  );
+  assert.strictEqual(
+    result.canManageOtForRow,
+    row.expectedCanManage,
+    `Standard row ${row.date}: Expected canManage=${row.expectedCanManage}, got ${result.canManageOtForRow}`
+  );
+});
+
+console.log("\nALL STANDARD EARLY-IN OT TESTS PASSED PERFECTLY! ✓✓✓");
