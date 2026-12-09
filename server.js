@@ -1998,7 +1998,7 @@ function getSyncServiceSecret() {
   return String(process.env.SYNC_SERVICE_TOKEN || process.env.ATTENDANCE_IMPORT_TOKEN || "").trim();
 }
 
-function normalizeStaffRole(rawRole) {
+function normalizeStaffRole(rawRole) {  
   const normalized = String(rawRole || "").trim().toLowerCase();
   return VALID_STAFF_ROLES.has(normalized) ? normalized : null;
 }

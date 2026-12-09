@@ -340,7 +340,7 @@ export default function AttendanceTable() {
 
       const { error } = await supabase
         .from("attendance")
-        .update({ device_time: updatedTime, event, status: updatedStatus, method: "admin-entry" })
+        .update({ device_time: updatedTime, event, status: updatedStatus })
         .eq("id", rec.id);
 
       if (error) {
@@ -358,7 +358,7 @@ export default function AttendanceTable() {
         return;
       }
       setRecords((prev) =>
-        prev.map((r) => (r.id === rec.id ? { ...r, device_time: updatedTime, event, status: updatedStatus, method: "admin-entry" } : r))
+        prev.map((r) => (r.id === rec.id ? { ...r, device_time: updatedTime, event, status: updatedStatus } : r))
       );
       showToast("Attendance updated successfully!");
     } catch (e) {
