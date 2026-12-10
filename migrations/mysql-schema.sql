@@ -612,4 +612,32 @@ ON DUPLICATE KEY UPDATE
 -- -----------------------------------------------------------------------------
 -- 14. RESTORE CONFIGURATION
 -- -----------------------------------------------------------------------------
+-- -----------------------------------------------------------------------------
+-- 13B. TABLE: thirteenth_month_payouts (2027+ Official 13th Month Pay Releases)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `thirteenth_month_payouts` (
+  `id` VARCHAR(36) NOT NULL,
+  `person_id` VARCHAR(191) NOT NULL,
+  `person_name` VARCHAR(255) NULL,
+  `department` VARCHAR(255) NULL,
+  `year` INT NOT NULL,
+  `cutoff_mode` VARCHAR(30) NOT NULL DEFAULT 'full-year',
+  `months_worked` INT NOT NULL DEFAULT 0,
+  `total_days_present` DECIMAL(10, 3) NOT NULL DEFAULT 0.000,
+  `total_basic_salary` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  `adjustment` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  `adjustment_note` VARCHAR(255) NULL,
+  `thirteenth_month_pay` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+  `monthly_breakdown` JSON NULL,
+  `released` TINYINT(1) NOT NULL DEFAULT 1,
+  `released_by` VARCHAR(255) NULL,
+  `released_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `unique_thirteenth_month_person_year` (`person_id`, `year`),
+  KEY `idx_thirteenth_month_year` (`year`),
+  CONSTRAINT `fk_thirteenth_month_person` FOREIGN KEY (`person_id`) REFERENCES `persons` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 SET FOREIGN_KEY_CHECKS = 1;

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import Swal from "sweetalert2";
 import { FiSun, FiMoon, FiAlertTriangle, FiCalendar, FiClock, FiDollarSign } from "react-icons/fi";
 import { supabase } from "../mysqlClient";
@@ -22,10 +23,20 @@ const DEFAULT_SETTINGS = {
 };
 
 export default function AdminSettings() {
+  const [searchParams] = useSearchParams();
+  const initialTab = searchParams.get("tab") === "holidays" ? "holidays" : "work-hours";
+  const initialHolidayMonth = searchParams.get("month") || null;
+
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [settingId, setSettingId] = useState(1);
   const [saving, setSaving] = useState(false);
-  const [activeTab, setActiveTab] = useState("work-hours");
+  const [activeTab, setActiveTab] = useState(initialTab);
+
+  useEffect(() => {
+    if (searchParams.get("tab") === "holidays") {
+      setActiveTab("holidays");
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     async function fetchSettings() {
@@ -234,7 +245,7 @@ export default function AdminSettings() {
   };
 
   return (
-    <div className="admin-settings-container max-w-[1200px] mx-auto mt-0 mb-6 px-4 py-4 bg-white rounded-[32px] border border-gray-100 text-gray-800 font-sans shadow-none">
+    <div className="admin-settings-container w-full mt-0 mb-6 px-4 sm:px-6 py-4 bg-white rounded-[32px] border border-gray-100 text-gray-800 font-sans shadow-none">
       <style>{`
         .admin-settings-container,
         .admin-settings-container * {
@@ -638,7 +649,7 @@ export default function AdminSettings() {
       {/* Tab 2: Manage Holidays */}
       {activeTab === "holidays" && (
         <div>
-          <HolidayManagerGlobal />
+          <HolidayManagerGlobal initialMonth={initialHolidayMonth} />
         </div>
       )}
     </div>

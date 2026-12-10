@@ -18,6 +18,7 @@ import {
   MdOutlineAccessTime,
   MdSettings,
   MdPayments,
+  MdAccountBalanceWallet,
   MdPersonAddAlt1,
   MdBusiness,
   MdHistory,
@@ -37,6 +38,7 @@ const mainNavItems = [
     icon: <FiMapPin />,
   },
   { label: "View Payroll", path: "/admin/payroll", icon: <MdPayments /> },
+  { label: "13th Month Pay", path: "/admin/thirteenth-month", icon: <MdAccountBalanceWallet /> },
   { label: "Persons", path: "/admin/persons", icon: <FiUsers /> },
   {
     label: "Department rates",

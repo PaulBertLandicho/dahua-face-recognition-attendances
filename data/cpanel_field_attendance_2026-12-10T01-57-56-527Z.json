@@ -1,0 +1,36 @@
+[
+  {
+    "remote_id": 12943892,
+    "person_id": "15",
+    "name": "Rodel",
+    "department": "ON CALL- TECHNICAL PERSONNEL I",
+    "event": "time-in",
+    "point": null,
+    "method": "field-site",
+    "device_time": "2026-12-10 07:33:45",
+    "attendance_work_date": "2026-12-10",
+    "attendance_slot": "morning_time_in",
+    "status": "on-time",
+    "ot_status": "pending",
+    "archived": 0,
+    "photo": null,
+    "notes": null
+  },
+  {
+    "remote_id": 12943893,
+    "person_id": "17",
+    "name": "Neil John",
+    "department": "ON CALL- TECHNICAL PERSONNEL",
+    "event": "time-in",
+    "point": null,
+    "method": "field-site",
+    "device_time": "2026-12-10 07:59:22",
+    "attendance_work_date": "2026-12-10",
+    "attendance_slot": "morning_time_in",
+    "status": "on-time",
+    "ot_status": "pending",
+    "archived": 0,
+    "photo": null,
+    "notes": null
+  }
+]

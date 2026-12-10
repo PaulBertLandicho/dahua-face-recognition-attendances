@@ -1,10 +1,12 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useEffect, useState, useCallback, useRef, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import Swal from "sweetalert2";
 import { calculatePayroll, calculateTieredLateDeduction } from "./Payroll";
 import PayslipModal from "./PayslipModals/PayslipModal";
 import { getDetailedAttendance, saveOtStatusLocal } from "./attendanceDetails";
 import { generateAllPayslipsPdf } from "./PayslipModals/generatePayslipPdf";
 import { hasHolidayPayEligibility } from "../utils/holidayPayEligibility";
+import { getPhHolidaysForRange, normalizeHolidayDate } from "../utils/phHolidays";
 import * as XLSX from "xlsx";
 import {
   FiSearch,
@@ -27,6 +29,7 @@ import {
   FiClock,
   FiArrowUp,
   FiArrowDown,
+  FiAlertTriangle,
 } from "react-icons/fi";
 
 import { supabase } from "../mysqlClient";
@@ -175,6 +178,7 @@ function InlineCalendarPopup({ value, viewDate, onViewDateChange, onSelectDate, 
 }
 
 export default function PayrollPage() {
+  const navigate = useNavigate();
   const [persons, setPersons] = useState([]);
   const [deptRates, setDeptRates] = useState([]);
   const [payrollPeriods, setPayrollPeriods] = useState([]); // [{personId, period, payroll, released}]
@@ -204,6 +208,27 @@ export default function PayrollPage() {
   const [fromViewDate, setFromViewDate] = useState(() => new Date());
   const [toViewDate, setToViewDate] = useState(() => new Date());
   const datePickerContainerRef = useRef(null);
+
+  // Detect any official PH holidays in the active cutoff period not yet approved in `holidays`
+  const unapprovedCutoffHolidays = useMemo(() => {
+    if (!startDate || !endDate) return [];
+    const detected = getPhHolidaysForRange(startDate, endDate);
+    if (!detected.length) return [];
+
+    const savedDateSet = new Set(
+      (rawHolidays || [])
+        .map((h) => normalizeHolidayDate(h.date || h.holiday_date))
+        .filter(Boolean)
+    );
+    let dismissedSet = new Set();
+    try {
+      const raw = localStorage.getItem("dismissed_ph_holidays_v1");
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) dismissedSet = new Set(parsed);
+    } catch (e) {}
+
+    return detected.filter((h) => !savedDateSet.has(h.date) && !dismissedSet.has(h.date));
+  }, [startDate, endDate, rawHolidays]);
 
   useEffect(() => {
     if (startDate) {
@@ -2587,6 +2612,44 @@ export default function PayrollPage() {
           </div>
         </div>
       </div>
+
+      {/* Unapproved Auto-Detected PH Holiday Reminder Banner */}
+      {unapprovedCutoffHolidays.length > 0 && (
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <FiAlertTriangle className="text-amber-600 text-xl shrink-0 mt-0.5" />
+            <div>
+              <div className="text-sm font-bold text-amber-900">
+                {unapprovedCutoffHolidays.length} Auto-Detected PH Holiday
+                {unapprovedCutoffHolidays.length > 1 ? "s" : ""} Pending Approval in This Cutoff
+              </div>
+              <div className="text-xs text-amber-800 mt-1 flex flex-wrap gap-1.5">
+                {unapprovedCutoffHolidays.map((h) => (
+                  <span
+                    key={h.date}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-amber-200 font-semibold"
+                  >
+                    {h.date}: {h.name} ({h.type === "regular" ? "Regular" : "Special"}
+                    {h.isRestDay ? " · Rest Day" : ""})
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const firstMonth = unapprovedCutoffHolidays[0]?.date?.slice(0, 7) || "";
+              navigate(
+                `/admin/settings?tab=holidays${firstMonth ? `&month=${encodeURIComponent(firstMonth)}` : ""}`
+              );
+            }}
+            className="px-4 py-2 rounded-lg bg-[#237227] text-white text-xs font-semibold border-none cursor-pointer shrink-0 self-start sm:self-center"
+          >
+            Review &amp; Approve in Manage Holidays
+          </button>
+        </div>
+      )}
 
       {/* Executive Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">

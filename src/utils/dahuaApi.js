@@ -224,3 +224,10 @@ export async function deleteAdminAccount(id) {
   });
 }
 
+export async function fetchDetectedPhHolidays(year) {
+  return fetchDahuaApi(`/api/holidays/detect?year=${encodeURIComponent(year)}`, {
+    method: "GET",
+  });
+}
+
+

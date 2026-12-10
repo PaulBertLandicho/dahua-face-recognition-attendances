@@ -269,6 +269,40 @@ async function recordDeviceSyncStatus({ type, success, error = null }) {
   }
 })();
 
+// Ensure thirteenth_month_payouts table exists (official tracking starts January 2027)
+const MIN_THIRTEENTH_MONTH_YEAR = 2027;
+(async () => {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`thirteenth_month_payouts\` (
+        \`id\` VARCHAR(36) NOT NULL,
+        \`person_id\` VARCHAR(191) NOT NULL,
+        \`person_name\` VARCHAR(255) NULL,
+        \`department\` VARCHAR(255) NULL,
+        \`year\` INT NOT NULL,
+        \`cutoff_mode\` VARCHAR(30) NOT NULL DEFAULT 'full-year',
+        \`months_worked\` INT NOT NULL DEFAULT 0,
+        \`total_days_present\` DECIMAL(10, 3) NOT NULL DEFAULT 0.000,
+        \`total_basic_salary\` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+        \`adjustment\` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+        \`adjustment_note\` VARCHAR(255) NULL,
+        \`thirteenth_month_pay\` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+        \`monthly_breakdown\` JSON NULL,
+        \`released\` TINYINT(1) NOT NULL DEFAULT 1,
+        \`released_by\` VARCHAR(255) NULL,
+        \`released_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (\`id\`),
+        UNIQUE KEY \`unique_thirteenth_month_person_year\` (\`person_id\`, \`year\`),
+        KEY \`idx_thirteenth_month_year\` (\`year\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  } catch (e) {
+    console.warn("thirteenth_month_payouts table check warning:", e.message);
+  }
+})();
+
 // Ensure late tier deduction columns exist in settings table
 (async () => {
   try {
@@ -2583,6 +2617,108 @@ app.delete("/api/admin/accounts/:id", requireAdmin, async (req, res) => {
 });
 
 // ==========================================
+// PHILIPPINE HOLIDAY AUTO-DETECTION ROUTE
+// ==========================================
+const detectedHolidayCache = new Map();
+const DETECTED_HOLIDAY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+function classifyPhilippineHolidayType(name = "", localName = "") {
+  const combined = `${name} ${localName}`.toLowerCase();
+  const regularPatterns = [
+    /new year'?s day/,
+    /maundy thursday/,
+    /good friday/,
+    /araw ng kagitingan/,
+    /day of valor/,
+    /labor day/,
+    /labour day/,
+    /independence day/,
+    /national heroes/,
+    /bonifacio/,
+    /christmas day/,
+    /rizal day/,
+    /eid'?l?\s*fitr/,
+    /eid\s*al-?fitr/,
+    /eid'?l?\s*adha/,
+    /eid\s*al-?adha/,
+  ];
+  if (regularPatterns.some((re) => re.test(combined))) {
+    return "regular";
+  }
+  return "special";
+}
+
+function fetchJsonHttps(urlStr, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(urlStr, { timeout: timeoutMs }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        body += chunk;
+      });
+      res.on("end", () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          return reject(new Error(`HTTP ${res.statusCode}`));
+        }
+        try {
+          resolve(JSON.parse(body));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("Request timed out")));
+    req.on("error", reject);
+  });
+}
+
+app.get("/api/holidays/detect", requireStaffAuth, async (req, res) => {
+  const year = parseInt(req.query.year || new Date().getFullYear(), 10);
+  if (!Number.isFinite(year) || year < 2000 || year > 2100) {
+    return res.status(400).json({ error: { message: "Invalid year parameter." } });
+  }
+
+  const cached = detectedHolidayCache.get(year);
+  if (cached && Date.now() - cached.fetchedAt < DETECTED_HOLIDAY_CACHE_TTL_MS) {
+    return res.json({ year, holidays: cached.holidays, source: cached.source, cached: true });
+  }
+
+  try {
+    const remote = await fetchJsonHttps(`https://date.nager.at/api/v3/PublicHolidays/${year}/PH`, 6000);
+    const holidays = Array.isArray(remote)
+      ? remote
+          .filter((item) => item && item.date && (item.name || item.localName))
+          .map((item) => {
+            const label = String(item.localName || item.name || "").trim();
+            const type = classifyPhilippineHolidayType(item.name, item.localName);
+            const isIslamic = /eid/i.test(`${item.name || ""} ${item.localName || ""}`);
+            return {
+              date: String(item.date).slice(0, 10),
+              name: label,
+              type,
+              needsConfirmation: isIslamic,
+              proclamationNote: isIslamic
+                ? "Verify official Malacañang proclamation date"
+                : null,
+              source: "api",
+            };
+          })
+      : [];
+
+    detectedHolidayCache.set(year, { holidays, source: "nager-api", fetchedAt: Date.now() });
+    return res.json({ year, holidays, source: "nager-api", cached: false });
+  } catch (err) {
+    console.warn(`[Holidays Detect] Live API lookup failed for ${year}:`, err.message);
+    return res.json({
+      year,
+      holidays: [],
+      source: "offline-fallback",
+      warning: "Live holiday API unreachable; using built-in Philippine holiday calendar.",
+    });
+  }
+});
+
+// ==========================================
 // DAHUA SYNC ROUTES (MySQL)
 // ==========================================
 app.post(["/api/users/import", "/api/dahua/push-users"], requireAdminOrServiceToken, async (req, res) => {
@@ -3507,6 +3643,12 @@ const TABLE_SCHEMA_COLUMNS = {
     "detailed_attendance", "released", "action", "released_by", "released_at", "created_at", "updated_at",
   ]),
   expenses: new Set(["id", "person_id", "period", "item_name", "amount", "expense_date", "note", "created_at"]),
+  thirteenth_month_payouts: new Set([
+    "id", "person_id", "person_name", "department", "year", "cutoff_mode",
+    "months_worked", "total_days_present", "total_basic_salary", "adjustment",
+    "adjustment_note", "thirteenth_month_pay", "monthly_breakdown", "released",
+    "released_by", "released_at", "created_at", "updated_at",
+  ]),
 };
 
 const NEVER_READ_PERSON_COLUMNS = new Set(["password", "token_version"]);
@@ -3832,6 +3974,9 @@ app.post("/api/db/query", async (req, res) => {
         if (copy.detailed_attendance && typeof copy.detailed_attendance === "string") {
           try { copy.detailed_attendance = JSON.parse(copy.detailed_attendance); } catch (e) {}
         }
+        if (copy.monthly_breakdown && typeof copy.monthly_breakdown === "string") {
+          try { copy.monthly_breakdown = JSON.parse(copy.monthly_breakdown); } catch (e) {}
+        }
         return copy;
       });
 
@@ -3858,9 +4003,20 @@ app.post("/api/db/query", async (req, res) => {
         if (!item || typeof item !== "object") continue;
         const itemObj = { ...item };
 
-        // Auto-generate UUID if missing for tables using string UUIDs (like persons)
-        if (!itemObj.id && table === "persons") {
+        // Auto-generate UUID if missing for tables using string UUIDs (like persons / thirteenth_month_payouts)
+        if (!itemObj.id && (table === "persons" || table === "thirteenth_month_payouts")) {
           itemObj.id = crypto.randomUUID();
+        }
+        if (table === "thirteenth_month_payouts") {
+          const yr = Number(itemObj.year);
+          if (!Number.isInteger(yr) || yr < MIN_THIRTEENTH_MONTH_YEAR) {
+            return res.status(400).json({
+              error: {
+                message: `13th month pay tracking starts in ${MIN_THIRTEENTH_MONTH_YEAR}. Year ${itemObj.year} is not allowed.`,
+              },
+            });
+          }
+          itemObj.year = yr;
         }
 
         const passwordError = await sanitizePersonWritePayload(table, itemObj);
@@ -3922,6 +4078,9 @@ app.post("/api/db/query", async (req, res) => {
         }
         if (itemObj.detailed_attendance && typeof itemObj.detailed_attendance === "object") {
           itemObj.detailed_attendance = JSON.stringify(itemObj.detailed_attendance);
+        }
+        if (itemObj.monthly_breakdown && typeof itemObj.monthly_breakdown === "object") {
+          itemObj.monthly_breakdown = JSON.stringify(itemObj.monthly_breakdown);
         }
         for (const k in itemObj) {
           if (k === "__faceTokenPayload") continue;
@@ -3999,6 +4158,18 @@ app.post("/api/db/query", async (req, res) => {
 
       const itemObj = { ...payloadData };
       delete itemObj.id;
+
+      if (table === "thirteenth_month_payouts" && itemObj.year !== undefined) {
+        const yr = Number(itemObj.year);
+        if (!Number.isInteger(yr) || yr < MIN_THIRTEENTH_MONTH_YEAR) {
+          return res.status(400).json({
+            error: {
+              message: `13th month pay tracking starts in ${MIN_THIRTEENTH_MONTH_YEAR}. Year ${itemObj.year} is not allowed.`,
+            },
+          });
+        }
+        itemObj.year = yr;
+      }
 
       const passwordError = await sanitizePersonWritePayload(table, itemObj);
       if (passwordError) {
@@ -4086,6 +4257,21 @@ app.post("/api/db/query", async (req, res) => {
         if (!item || typeof item !== "object") continue;
         const itemObj = { ...item };
 
+        if (!itemObj.id && table === "thirteenth_month_payouts") {
+          itemObj.id = crypto.randomUUID();
+        }
+        if (table === "thirteenth_month_payouts") {
+          const yr = Number(itemObj.year);
+          if (!Number.isInteger(yr) || yr < MIN_THIRTEENTH_MONTH_YEAR) {
+            return res.status(400).json({
+              error: {
+                message: `13th month pay tracking starts in ${MIN_THIRTEENTH_MONTH_YEAR}. Year ${itemObj.year} is not allowed.`,
+              },
+            });
+          }
+          itemObj.year = yr;
+        }
+
         const passwordError = await sanitizePersonWritePayload(table, itemObj);
         if (passwordError) {
           return res.status(400).json({ error: { message: passwordError } });
@@ -4096,6 +4282,9 @@ app.post("/api/db/query", async (req, res) => {
         }
         if (itemObj.detailed_attendance && typeof itemObj.detailed_attendance === "object") {
           itemObj.detailed_attendance = JSON.stringify(itemObj.detailed_attendance);
+        }
+        if (itemObj.monthly_breakdown && typeof itemObj.monthly_breakdown === "object") {
+          itemObj.monthly_breakdown = JSON.stringify(itemObj.monthly_breakdown);
         }
 
         const upsertKeys = Object.keys(itemObj);
