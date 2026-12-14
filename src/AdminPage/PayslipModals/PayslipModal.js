@@ -195,7 +195,7 @@ export default function PayslipModal({
     getHolidays();
   }, [person, period]);
 
-  // Fetch person's full attendance history if not already supplied via prop
+  // Fetch person's cutoff-scoped attendance (±14d window for holiday eligibility) if not supplied via prop
   useEffect(() => {
     if (Array.isArray(allAttendance) && allAttendance.length > 0) {
       setInternalAllAttendance(allAttendance);
@@ -205,14 +205,28 @@ export default function PayslipModal({
     let mounted = true;
     async function fetchPersonAttendance() {
       try {
-        const { data, error } = await supabase
+        let query = supabase
           .from("attendance")
           .select(
-            "id, person_id, event, device_time, status, method, archived, attendance_work_date, date",
+            "id, person_id, event, device_time, status, method, archived, attendance_work_date",
           )
           .eq("person_id", person.id)
-          .eq("archived", 0)
-          .order("device_time", { ascending: true });
+          .eq("archived", 0);
+
+        if (typeof period === "string" && period.includes("_to_")) {
+          const [startStr, endStr] = period.split("_to_");
+          if (/^\d{4}-\d{2}-\d{2}$/.test(startStr) && /^\d{4}-\d{2}-\d{2}$/.test(endStr)) {
+            const shiftYmd = (ymd, days) => {
+              const [y, m, d] = ymd.split("-").map(Number);
+              return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+            };
+            query = query
+              .gte("device_time", `${shiftYmd(startStr, -14)} 00:00:00`)
+              .lte("device_time", `${shiftYmd(endStr, 14)} 23:59:59`);
+          }
+        }
+
+        const { data, error } = await query.order("device_time", { ascending: true });
         if (!error && data && mounted) {
           setInternalAllAttendance(data);
         }
@@ -222,7 +236,7 @@ export default function PayslipModal({
     return () => {
       mounted = false;
     };
-  }, [person?.id, allAttendance]);
+  }, [person?.id, period, allAttendance]);
 
   // Fetch total cash advances for this person within the payroll period
   useEffect(() => {

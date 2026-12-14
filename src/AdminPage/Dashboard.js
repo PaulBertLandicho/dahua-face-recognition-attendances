@@ -1,6 +1,5 @@
 import React, { useEffect, useState, useRef, useMemo, Fragment } from "react";
 import { useNavigate } from "react-router-dom";
-import { supabase } from "../mysqlClient";
 import Swal from "sweetalert2";
 import {
   FiUsers,
@@ -14,6 +13,11 @@ import {
   FiSearch,
 } from "react-icons/fi";
 import { determineAttendanceStatus, getAttendanceStatus } from "./attendanceUtils";
+import {
+  fetchDashboardSummary,
+  fetchReleasedHistoryPage,
+  getLocalTodayKey,
+} from "../utils/adminLazyApi";
 import * as XLSX from "xlsx";
 
 function compactNumber(n) {
@@ -21,45 +25,6 @@ function compactNumber(n) {
   if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
   if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
   return String(n);
-}
-
-function buildLastNMonths(n = 12) {
-  const res = [];
-  const now = new Date();
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    const label = d.toLocaleString("en-US", { month: "short", year: "numeric" });
-    res.push({ key, label });
-  }
-  return res;
-}
-
-function buildLastNDays(n = 30) {
-  const res = [];
-  const now = new Date();
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    const label = d.toLocaleString("en-US", { month: "short", day: "numeric" });
-    res.push({ key, label });
-  }
-  return res;
-}
-
-function buildLastNWeeks(n = 12) {
-  const res = [];
-  const now = new Date();
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(d.getDate() - i * 7);
-    const day = (d.getDay() + 6) % 7;
-    const start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - day);
-    const key = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}-${String(start.getDate()).padStart(2, "0")}`;
-    const label = start.toLocaleString("en-US", { month: "short", day: "numeric" });
-    res.push({ key, label });
-  }
-  return res;
 }
 
 function formatPeriod(period) {
@@ -115,11 +80,18 @@ export default function Dashboard() {
   }, []);
 
   const [attendance, setAttendance] = useState([]);
+  const [chartBuckets, setChartBuckets] = useState({ day: [], week: [], month: [] });
+  const [totalAttendance, setTotalAttendance] = useState(0);
   const [persons, setPersons] = useState([]);
   const [totalEmployees, setTotalEmployees] = useState(0);
   const [settings, setSettings] = useState(null);
   const [releasedHistory, setReleasedHistory] = useState([]);
+  const [releasedHistoryTotal, setReleasedHistoryTotal] = useState(0);
+  const [releasedPage, setReleasedPage] = useState(1);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
   const [historySearch, setHistorySearch] = useState("");
+  const [debouncedHistorySearch, setDebouncedHistorySearch] = useState("");
+  const initialMountRef = useRef(true);
   const [, setLoading] = useState(true);
   const [tooltip, setTooltip] = useState({ visible: false, x: 0, y: 0, title: "", items: [] });
   const presentCardRef = useRef(null);
@@ -127,54 +99,42 @@ export default function Dashboard() {
   const tooltipHideTimerRef = useRef(null);
   const [photoModal, setPhotoModal] = useState({ visible: false, src: "", title: "" });
 
+  // Debounce history feed search
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedHistorySearch(historySearch.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [historySearch]);
+
   useEffect(() => {
     let mounted = true;
+    let activeController = null;
+
     async function load() {
+      if (activeController) activeController.abort();
+      activeController = new AbortController();
       setLoading(true);
       try {
-        const cutoff = new Date();
-        cutoff.setMonth(cutoff.getMonth() - 6);
-        const now = new Date();
-        const pad = (n) => String(n).padStart(2, "0");
-        // Include 1 day buffer before local midnight so timezone offsets never clip today's punches,
-        // without pulling 6 months of attendance photo blobs.
-        const todayPhotoStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-        const todayPhotoCutoff = `${todayPhotoStart.getFullYear()}-${pad(todayPhotoStart.getMonth() + 1)}-${pad(todayPhotoStart.getDate())} 00:00:00`;
-
-        const [attRes, todayPhotosRes, personsRes, settingsRes, releasedRes] = await Promise.all([
-          supabase
-            .from("attendance")
-            .select("id,device_time,person_id,name,department,event,status,method,point")
-            .gte("device_time", cutoff.toISOString()),
-          supabase
-            .from("attendance")
-            .select("id,photo")
-            .gte("device_time", todayPhotoCutoff),
-          supabase.from("persons").select("id,name,department,registration_photo", { count: 'exact' }),
-          supabase.from("settings").select("*").eq("id", 1).maybeSingle(),
-          supabase
-            .from("payroll_released_history")
-            .select("*")
-            .order("released_at", { ascending: false }),
-        ]);
-
-        if (!mounted) return;
-        const todayPhotoById = new Map(
-          (todayPhotosRes?.data || [])
-            .filter((row) => row && row.id != null && row.photo)
-            .map((row) => [String(row.id), row.photo])
+        const summary = await fetchDashboardSummary(
+          { today: getLocalTodayKey() },
+          { signal: activeController.signal }
         );
-        const attendanceRows = (attRes.data || []).map((row) => {
-          const todayPhoto = row && row.id != null ? todayPhotoById.get(String(row.id)) : null;
-          return todayPhoto && !row.photo ? { ...row, photo: todayPhoto } : row;
-        });
-        setAttendance(attendanceRows);
-        setPersons(personsRes.data || []);
-        try { console.debug && console.debug("personsRes", personsRes); } catch (e) {}
-        setTotalEmployees((personsRes && personsRes.data && personsRes.data.length) || 0);
-        setReleasedHistory(releasedRes.data || []);
-        setSettings(settingsRes && settingsRes.data ? settingsRes.data : null);
+        if (!mounted) return;
+        setChartBuckets(summary.charts || { day: [], week: [], month: [] });
+        setTotalAttendance(Number(summary.totalAttendance || 0));
+        setAttendance(Array.isArray(summary.todayAttendance) ? summary.todayAttendance : []);
+        const pList = Array.isArray(summary.persons) ? summary.persons : [];
+        setPersons(pList);
+        setTotalEmployees(Number(summary.totalEmployees ?? pList.length));
+        setSettings(summary.settings || null);
+        setReleasedHistory(Array.isArray(summary.releasedHistory) ? summary.releasedHistory : []);
+        setReleasedHistoryTotal(
+          Number(summary.releasedHistoryTotal ?? (summary.releasedHistory?.length || 0))
+        );
+        setReleasedPage(1);
       } catch (err) {
+        if (err?.name === "AbortError") return;
         console.error(err);
         Swal.fire("Data load error", err.message || String(err), "error");
       } finally {
@@ -185,9 +145,80 @@ export default function Dashboard() {
     const int = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) load(); }, 300_000);
     return () => {
       mounted = false;
+      if (activeController) activeController.abort();
       clearInterval(int);
     };
   }, []);
+
+  // Lazy server-side search for the Released Payroll History Feed
+  useEffect(() => {
+    if (initialMountRef.current) {
+      initialMountRef.current = false;
+      return;
+    }
+    const controller = new AbortController();
+    let mounted = true;
+    async function loadFilteredFeed() {
+      setLoadingMoreHistory(true);
+      try {
+        const res = await fetchReleasedHistoryPage(
+          {
+            page: 1,
+            pageSize: 10,
+            search: debouncedHistorySearch,
+            sortKey: "released_at",
+            sortOrder: "desc",
+          },
+          { signal: controller.signal }
+        );
+        if (!mounted) return;
+        setReleasedHistory(Array.isArray(res.data) ? res.data : []);
+        setReleasedHistoryTotal(Number(res.total || 0));
+        setReleasedPage(1);
+      } catch (err) {
+        if (err?.name !== "AbortError") {
+          console.error("Error searching released payroll feed:", err);
+        }
+      } finally {
+        if (mounted) setLoadingMoreHistory(false);
+      }
+    }
+    loadFilteredFeed();
+    return () => {
+      mounted = false;
+      controller.abort();
+    };
+  }, [debouncedHistorySearch]);
+
+  const handleLoadMoreReleasedHistory = async () => {
+    if (loadingMoreHistory || releasedHistory.length >= releasedHistoryTotal) return;
+    setLoadingMoreHistory(true);
+    try {
+      const nextPage = releasedPage + 1;
+      const res = await fetchReleasedHistoryPage({
+        page: nextPage,
+        pageSize: 10,
+        search: debouncedHistorySearch,
+        sortKey: "released_at",
+        sortOrder: "desc",
+      });
+      const nextRows = Array.isArray(res.data) ? res.data : [];
+      setReleasedHistory((prev) => {
+        const seen = new Set(prev.map((r) => String(r.id)));
+        const merged = [...prev];
+        for (const r of nextRows) {
+          if (!seen.has(String(r.id))) merged.push(r);
+        }
+        return merged;
+      });
+      setReleasedHistoryTotal(Number(res.total ?? releasedHistoryTotal));
+      setReleasedPage(nextPage);
+    } catch (err) {
+      console.error("Failed to load more released history:", err);
+    } finally {
+      setLoadingMoreHistory(false);
+    }
+  };
 
   useEffect(() => {
     setTotalEmployees((persons && persons.length) || 0);
@@ -196,49 +227,16 @@ export default function Dashboard() {
   const [viewMode, setViewMode] = useState("month");
 
   const chartData = useMemo(() => {
-    let buckets = [];
-    if (viewMode === "day") buckets = buildLastNDays(30);
-    else if (viewMode === "week") buckets = buildLastNWeeks(12);
-    else buckets = buildLastNMonths(12);
-
-    const counts = Object.fromEntries(buckets.map((b) => [b.key, 0]));
-
-    attendance.forEach((a) => {
-      try {
-        const d = new Date(a.device_time);
-        if (Number.isNaN(d.getTime())) return;
-        let key;
-        if (viewMode === "day") {
-          key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-        } else if (viewMode === "week") {
-          const day = (d.getDay() + 6) % 7;
-          const start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - day);
-          key = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}-${String(start.getDate()).padStart(2, "0")}`;
-        } else {
-          key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-        }
-        if (key in counts) counts[key]++;
-      } catch (e) {}
-    });
-
-    return buckets.map((b) => ({ label: b.label, value: counts[b.key] || 0 }));
-  }, [attendance, viewMode]);
-
-  const totalAttendance = attendance.length;
+    const list = chartBuckets?.[viewMode];
+    if (Array.isArray(list) && list.length > 0) {
+      return list.map((b) => ({ label: b.label, value: Number(b.value || 0) }));
+    }
+    return [];
+  }, [chartBuckets, viewMode]);
 
   const personMap = useMemo(() => Object.fromEntries((persons || []).map((p) => [String(p.id), p])), [persons]);
 
-  const filteredReleasedHistory = useMemo(() => {
-    const q = (historySearch || "").trim().toLowerCase();
-    if (!q) return releasedHistory;
-    return (releasedHistory || []).filter((item) => {
-      const name = String(item.person_name || personMap[item.person_id]?.name || "").toLowerCase();
-      const dept = String(item.department || personMap[item.person_id]?.department || "").toLowerCase();
-      const period = String(item.period || "").toLowerCase();
-      const by = String(item.released_by || "").toLowerCase();
-      return name.includes(q) || dept.includes(q) || period.includes(q) || by.includes(q);
-    });
-  }, [releasedHistory, historySearch, personMap]);
+  const filteredReleasedHistory = releasedHistory;
 
   const todayEntries = useMemo(() => {
     const now = new Date();
@@ -770,7 +768,7 @@ export default function Dashboard() {
                   Released Payroll History Feed
                 </h5>
                 <p className="m-0 text-xs text-gray-500 mt-0.5">
-                  Showing all {releasedHistory.length} released payslips
+                  Showing {releasedHistory.length} of {releasedHistoryTotal} released payslips
                 </p>
               </div>
               <button
@@ -846,6 +844,18 @@ export default function Dashboard() {
                   </div>
                 );
               })
+            )}
+            {releasedHistory.length < releasedHistoryTotal && (
+              <button
+                type="button"
+                onClick={handleLoadMoreReleasedHistory}
+                disabled={loadingMoreHistory}
+                className="w-full py-2 mt-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-[#237227] cursor-pointer disabled:opacity-50"
+              >
+                {loadingMoreHistory
+                  ? "Loading more..."
+                  : `Load More (${releasedHistoryTotal - releasedHistory.length} remaining)`}
+              </button>
             )}
           </div>
         </div>

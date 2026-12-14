@@ -1,125 +1,68 @@
 import React, { useState, useEffect } from "react";
 import * as XLSX from "xlsx";
-import { supabase } from "../mysqlClient";
 import { FiSearch, FiDownload } from "react-icons/fi";
+import { fetchPayrollActivityLogsPage } from "../utils/adminLazyApi";
 
 export default function ReleasedPayrollLogs() {
   const [logs, setLogs] = useState([]);
-  const [page, setPage] = useState(0);
-  const [pageSize] = useState(100);
-  const [loadingPage, setLoadingPage] = useState(false);
-  const [hasMore, setHasMore] = useState(true);
+  const [totalRecords, setTotalRecords] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 10;
+  const [loadingPage, setLoadingPage] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sortKey, setSortKey] = useState("timestamp");
   const [sortOrder, setSortOrder] = useState("desc");
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearch, sortKey, sortOrder]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     let mounted = true;
-    async function fetchLogsPage(p = 0) {
+    async function loadLogsPage() {
       setLoadingPage(true);
       try {
-        const start = p * pageSize;
-        const end = start + pageSize - 1;
-        const { data, error } = await supabase
-          .from("payroll_activity_logs")
-          .select(
-            "id, payroll_period_id, person_id, person_name, released_by, action, timestamp",
-          )
-          .order("timestamp", { ascending: false })
-          .range(start, end);
-        if (error) throw error;
+        const res = await fetchPayrollActivityLogsPage(
+          {
+            page: currentPage,
+            pageSize: itemsPerPage,
+            search: debouncedSearch,
+            sortKey,
+            sortOrder,
+          },
+          { signal: controller.signal }
+        );
         if (!mounted) return;
-        if (Array.isArray(data)) {
-          if (p === 0) setLogs(data || []);
-          else setLogs((prev) => [...(prev || []), ...(data || [])]);
-          setHasMore((data || []).length === pageSize);
-          setPage(p);
-        }
+        setLogs(Array.isArray(res.data) ? res.data : []);
+        setTotalRecords(Number(res.total || 0));
+        setTotalPages(Math.max(1, Number(res.totalPages || 1)));
       } catch (err) {
+        if (err?.name === "AbortError") return;
         console.error("Failed to load payroll activity logs page", err);
       } finally {
         if (mounted) setLoadingPage(false);
       }
     }
-    fetchLogsPage(0);
-
-    // realtime subscription to new logs — prepend to current list
-    const sub = supabase
-      .channel("public:payroll_activity_logs")
-      .on(
-        "postgres_changes",
-        { event: "INSERT", schema: "public", table: "payroll_activity_logs" },
-        (payload) => {
-          try {
-            const newRow = payload.new;
-            setLogs((prev) => {
-              if (!prev || !prev.length) return [newRow];
-              if (prev.some((r) => r.id === newRow.id)) return prev;
-              return [newRow, ...prev];
-            });
-          } catch (e) {
-            console.error("realtime payload error", e);
-          }
-        },
-      )
-      .subscribe();
+    loadLogsPage();
     return () => {
       mounted = false;
-      try {
-        supabase.removeChannel(sub);
-      } catch (e) {
-        /* older clients */
-      }
+      controller.abort();
     };
-  }, [pageSize]);
+  }, [currentPage, debouncedSearch, sortKey, sortOrder]);
 
-  // Filter and sorting
-  const filteredLogs = logs.filter((log) => {
-    const searchLower = search.toLowerCase();
-    return (
-      !search ||
-      (log.person_id && log.person_id.toLowerCase().includes(searchLower)) ||
-      (log.payroll_period_id &&
-        String(log.payroll_period_id).toLowerCase().includes(searchLower)) ||
-      (log.person_name &&
-        log.person_name.toLowerCase().includes(searchLower)) ||
-      (log.released_by &&
-        log.released_by.toLowerCase().includes(searchLower)) ||
-      (log.action && log.action.toLowerCase().includes(searchLower))
-    );
-  });
-
-  const sortedLogs = [...filteredLogs].sort((a, b) => {
-    let aVal = a[sortKey];
-    let bVal = b[sortKey];
-    if (sortKey === "timestamp") {
-      aVal = new Date(a.timestamp);
-      bVal = new Date(b.timestamp);
-    } else {
-      aVal = (aVal || "").toString().toLowerCase();
-      bVal = (bVal || "").toString().toLowerCase();
-    }
-    if (aVal < bVal) return sortOrder === "asc" ? -1 : 1;
-    if (aVal > bVal) return sortOrder === "asc" ? 1 : -1;
-    return 0;
-  });
-
-  // Pagination logic
-  const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 10;
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [search]);
-
-  const activeRecords = sortedLogs;
-  const totalRecords = activeRecords.length;
-  const totalPages = Math.ceil(totalRecords / itemsPerPage) || 1;
   const startIndex = (currentPage - 1) * itemsPerPage;
-  const currentRecords = activeRecords.slice(
-    startIndex,
-    startIndex + itemsPerPage,
-  );
+  const currentRecords = logs;
 
   // Sorting handler
   const handleSort = (key) => {
@@ -131,36 +74,51 @@ export default function ReleasedPayrollLogs() {
     }
   };
 
-  // Export to Excel
-  const handleExportExcel = () => {
-    if (!Array.isArray(sortedLogs) || sortedLogs.length === 0) return;
-    const exportData = sortedLogs.map((row) => ({
-      Timestamp: row.timestamp ? new Date(row.timestamp).toLocaleString() : "",
-      "Payroll Period ID": row.payroll_period_id || "",
-      "Employee Name": row.person_name || "",
-      "Released By": row.released_by || "",
-      Action: row.action || "",
-    }));
-    if (exportData.length === 0) return;
-    const ws = XLSX.utils.json_to_sheet(exportData);
-
-    const colWidths = Object.keys(exportData[0]).map((key) => {
-      let maxLen = key ? String(key).length : 10;
-      exportData.forEach((row) => {
-        const val = row[key];
-        if (val !== undefined && val !== null) {
-          const len = String(val).length;
-          if (len > maxLen) maxLen = len;
-        }
+  // On-demand Excel export across all matching logs
+  const handleExportExcel = async () => {
+    if (exporting || totalRecords === 0) return;
+    setExporting(true);
+    try {
+      const res = await fetchPayrollActivityLogsPage({
+        search: debouncedSearch,
+        sortKey,
+        sortOrder,
+        isExport: true,
       });
-      return { wch: Math.max(maxLen + 4, 14) };
-    });
-    ws["!cols"] = colWidths;
-    if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+      const rows = Array.isArray(res.data) ? res.data : [];
+      if (rows.length === 0) return;
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Released Payroll Logs");
-    XLSX.writeFile(wb, "released_payroll_logs.xlsx");
+      const exportData = rows.map((row) => ({
+        Timestamp: row.timestamp ? new Date(row.timestamp).toLocaleString() : "",
+        "Payroll Period ID": row.payroll_period_id || "",
+        "Employee Name": row.person_name || "",
+        "Released By": row.released_by || "",
+        Action: row.action || "",
+      }));
+      const ws = XLSX.utils.json_to_sheet(exportData);
+
+      const colWidths = Object.keys(exportData[0]).map((key) => {
+        let maxLen = key ? String(key).length : 10;
+        exportData.forEach((row) => {
+          const val = row[key];
+          if (val !== undefined && val !== null) {
+            const len = String(val).length;
+            if (len > maxLen) maxLen = len;
+          }
+        });
+        return { wch: Math.max(maxLen + 4, 14) };
+      });
+      ws["!cols"] = colWidths;
+      if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Released Payroll Logs");
+      XLSX.writeFile(wb, "released_payroll_logs.xlsx");
+    } catch (err) {
+      console.error("Failed to export activity logs:", err);
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -245,7 +203,16 @@ export default function ReleasedPayrollLogs() {
               </tr>
             </thead>
             <tbody>
-              {currentRecords.length === 0 ? (
+              {loadingPage ? (
+                <tr>
+                  <td
+                    colSpan={4}
+                    className="text-center py-16 px-5 text-gray-500 text-base"
+                  >
+                    Loading activity logs...
+                  </td>
+                </tr>
+              ) : currentRecords.length === 0 ? (
                 <tr>
                   <td
                     colSpan={4}
@@ -295,37 +262,6 @@ export default function ReleasedPayrollLogs() {
               {Math.min(startIndex + itemsPerPage, totalRecords)}
             </strong>{" "}
             of <strong className="text-gray-700">{totalRecords}</strong> records
-            {hasMore && (
-              <span
-                onClick={async () => {
-                  if (loadingPage) return;
-                  const next = page + 1;
-                  setLoadingPage(true);
-                  try {
-                    const start = next * pageSize;
-                    const end = start + pageSize - 1;
-                    const { data, error } = await supabase
-                      .from("payroll_activity_logs")
-                      .select(
-                        "id, payroll_period_id, person_id, person_name, released_by, action, timestamp",
-                      )
-                      .order("timestamp", { ascending: false })
-                      .range(start, end);
-                    if (error) throw error;
-                    setLogs((prev) => [...(prev || []), ...(data || [])]);
-                    setPage(next);
-                    setHasMore((data || []).length === pageSize);
-                  } catch (err) {
-                    console.error("Failed to load more logs", err);
-                  } finally {
-                    setLoadingPage(false);
-                  }
-                }}
-                className="ml-2 text-blue-600 cursor-pointer underline hover:text-blue-800 text-xs"
-              >
-                {loadingPage ? "Loading..." : "(Load more from database)"}
-              </span>
-            )}
           </div>
           <div className="flex gap-1.5 items-center">
             <button

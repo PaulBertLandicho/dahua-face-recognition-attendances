@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import * as faceapi from "face-api.js";
 import { supabase } from "../mysqlClient";
 import Swal from "sweetalert2";
@@ -31,6 +31,11 @@ import {
   averageDescriptors,
 } from "../utils/faceUtils";
 import { checkIsMobileDevice } from "../utils/deviceUtils";
+import {
+  fetchPersonsPage,
+  fetchPersonsDescriptors,
+  getLocalTodayKey,
+} from "../utils/adminLazyApi";
 
 
 function DateTimeInput({ value, onChange, className, id, name }) {
@@ -78,10 +83,18 @@ function DateTimeInput({ value, onChange, className, id, name }) {
 
 export default function PersonsTable() {
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
   const [sortKey] = useState("created_at");
   const [sortOrder] = useState("desc");
   const [showArchived, setShowArchived] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 15;
+  const [totalPersons, setTotalPersons] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [loadingPage, setLoadingPage] = useState(true);
+  const [nextAvailableIdServer, setNextAvailableIdServer] = useState("");
+  const [exportingPersons, setExportingPersons] = useState(false);
 
   const [persons, setPersons] = useState([]);
   const [photoModal, setPhotoModal] = useState({ visible: false, src: "", title: "" });
@@ -153,98 +166,96 @@ export default function PersonsTable() {
   const editFileInputRef = useRef(null);
 
   useEffect(() => {
-    async function fetchPersons() {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearch, departmentFilter, showArchived, sortKey, sortOrder]);
+
+  // Fetch department rates once on mount
+  useEffect(() => {
+    let mounted = true;
+    async function loadDepartments() {
+      if (!supabase) return;
+      try {
+        const { data: deptData, error: deptErr } = await supabase
+          .from("department_rates")
+          .select("*");
+        if (mounted && !deptErr && Array.isArray(deptData)) {
+          setDeptRatesList(deptData);
+          const uniq = Array.from(
+            new Set(deptData.map((d) => d.department).filter(Boolean)),
+          );
+          setDepartments(uniq);
+        }
+      } catch (e) {
+        // ignore department fetch errors
+      }
+    }
+    loadDepartments();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const loadPersonsPage = useCallback(
+    async ({ silent = false, signal } = {}) => {
       if (!supabase) {
         setError(
           "Supabase client not configured. Check REACT_APP_SUPABASE_URL and REACT_APP_SUPABASE_ANON_KEY in your environment.",
         );
         return;
       }
+      if (!silent) setLoadingPage(true);
       try {
         setError(null);
-        const { data, error: err } = await supabase
-          .from("persons")
-          .select("*");
-        if (err) throw err;
-        const list = data || [];
-        setPersons(list);
-
-        // Fetch department rates list
-        try {
-          const { data: deptData, error: deptErr } = await supabase
-            .from("department_rates")
-            .select("*");
-          if (!deptErr && Array.isArray(deptData)) {
-            setDeptRatesList(deptData);
-            const uniq = Array.from(
-              new Set(deptData.map((d) => d.department).filter(Boolean)),
-            );
-            setDepartments(uniq);
-          }
-        } catch (e) {
-          // ignore department fetch errors
+        const res = await fetchPersonsPage(
+          {
+            page: currentPage,
+            pageSize: itemsPerPage,
+            search: debouncedSearch,
+            department: departmentFilter,
+            showArchived,
+            sortKey,
+            sortOrder,
+            today: getLocalTodayKey(),
+          },
+          { signal }
+        );
+        setPersons(Array.isArray(res.data) ? res.data : []);
+        setPresenceMap(res.presenceMap || {});
+        setTotalPersons(Number(res.total || 0));
+        setTotalPages(Math.max(1, Number(res.totalPages || 1)));
+        if (res.nextAvailableId) {
+          setNextAvailableIdServer(String(res.nextAvailableId));
         }
-
-        // Fetch today's attendance for presence
-        try {
-          const ids = list.map((p) => p.id).filter(Boolean);
-          if (ids.length) {
-            const now = new Date();
-            const pad = (n) => String(n).padStart(2, "0");
-            const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-            const { data: atts, error: attErr } = await supabase
-              .from("attendance")
-              .select("person_id, event, device_time")
-              .in("person_id", ids)
-              .gte("device_time", `${todayStr} 00:00:00`)
-              .lte("device_time", `${todayStr} 23:59:59`);
-              if (!attErr && Array.isArray(atts)) {
-                const pmap = {};
-                atts.forEach((r) => {
-                  const pid = r.person_id;
-                  if (!pmap[pid])
-                    pmap[pid] = {
-                      morning: false,
-                      afternoon: false,
-                      firstScan: null,
-                    };
-                  try {
-                    const dt = new Date(r.device_time);
-                    const hour = dt.getHours();
-                    const evt = (r.event || "").toLowerCase();
-                    if (evt === "time-in" || evt === "time-out") {
-                      if (hour < 12) pmap[pid].morning = true;
-                      else pmap[pid].afternoon = true;
-                    }
-                    pmap[pid].hasAttendance = true;
-                    // track earliest attendance scan for the person today
-                    if (!pmap[pid].firstScan)
-                      pmap[pid].firstScan = dt.toISOString();
-                    else {
-                      const existing = new Date(pmap[pid].firstScan);
-                      if (dt.getTime() < existing.getTime())
-                        pmap[pid].firstScan = dt.toISOString();
-                    }
-                  } catch (e) {}
-                });
-                // mark present if any session true or has attendance
-                Object.keys(pmap).forEach((k) => {
-                  pmap[k].present = !!(pmap[k].morning || pmap[k].afternoon || pmap[k].hasAttendance);
-                });
-                setPresenceMap(pmap);
-              }
-            }
-          } catch (e) {
-            // ignore attendance fetch errors
-          }
       } catch (err) {
+        if (err?.name === "AbortError") return;
         setError(err.message || "Failed to load persons.");
+      } finally {
+        if (!silent) setLoadingPage(false);
       }
-    }
-    fetchPersons();
-    const interval = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) fetchPersons(); }, 60_000); // 60s
-    return () => clearInterval(interval);
-  }, []);
+    },
+    [currentPage, itemsPerPage, debouncedSearch, departmentFilter, showArchived, sortKey, sortOrder]
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadPersonsPage({ silent: false, signal: controller.signal });
+    const interval = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        loadPersonsPage({ silent: true });
+      }
+    }, 60_000);
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [loadPersonsPage]);
 
   const handleEdit = (person) => {
     setEditPerson({ ...person });
@@ -252,8 +263,9 @@ export default function PersonsTable() {
     setShowEditModal(true);
   };
 
-  // Suggest next available Person ID (prefers Dahua numeric sequence if numeric IDs exist, else EMP001)
+  // Suggest next available Person ID (prefers server-computed max ID across all persons)
   const getNextAvailablePersonId = () => {
+    if (nextAvailableIdServer) return nextAvailableIdServer;
     const numericIds = (persons || [])
       .map((p) => {
         const str = String(p.id || "").trim();
@@ -344,11 +356,21 @@ export default function PersonsTable() {
     const normDesc = normalizeDescriptor(toFloat32Array(bestDetection.descriptor));
     const descArray = normDesc ? Array.from(normDesc) : null;
 
-    // Check against existing persons for duplicate face (< 0.35 Euclidean distance)
+    // Lazily fetch all existing face descriptors ONLY during photo upload/edit to check duplicate face (< 0.35 Euclidean distance)
     let duplicatePerson = null;
     if (normDesc) {
+      let descriptorCandidates = persons;
+      try {
+        const fetched = await fetchPersonsDescriptors();
+        if (Array.isArray(fetched) && fetched.length > 0) {
+          descriptorCandidates = fetched;
+        }
+      } catch (descErr) {
+        console.warn("Could not fetch lazy descriptors for duplicate check:", descErr);
+      }
+
       let bestDist = Infinity;
-      for (const p of persons) {
+      for (const p of descriptorCandidates) {
         if (!p || !p.descriptor) continue;
         if (excludePersonId && String(p.id) === String(excludePersonId)) continue;
         try {
@@ -649,6 +671,7 @@ export default function PersonsTable() {
         },
         ...prev,
       ]);
+      loadPersonsPage({ silent: true });
 
       handleCloseAddModal();
 
@@ -945,11 +968,8 @@ export default function PersonsTable() {
             },
           });
         } else {
-          setPersons((prev) =>
-            prev.map((p) =>
-              p.id === person.id ? { ...p, archived: true } : p,
-            ),
-          );
+          setPersons((prev) => prev.filter((p) => p.id !== person.id));
+          loadPersonsPage({ silent: true });
           Swal.fire({
             toast: true,
             position: "top-end",
@@ -979,9 +999,8 @@ export default function PersonsTable() {
     if (err) {
       Swal.fire("Error", err.message, "error");
     } else {
-      setPersons((prev) =>
-        prev.map((p) => (p.id === person.id ? { ...p, archived: false } : p))
-      );
+      setPersons((prev) => prev.filter((p) => p.id !== person.id));
+      loadPersonsPage({ silent: true });
       Swal.fire({
         toast: true,
         position: "top-end",
@@ -1034,6 +1053,7 @@ export default function PersonsTable() {
       if (delErr) throw delErr;
 
       setPersons((prev) => prev.filter((p) => p.id !== person.id));
+      loadPersonsPage({ silent: true });
       Swal.fire({
         toast: true,
         position: "top-end",
@@ -1671,74 +1691,9 @@ export default function PersonsTable() {
     }
   };
 
-  // Filter and sort
-  const filteredPersons = persons.filter((p) => {
-    if (showArchived ? !p.archived : p.archived) return false;
-    const matchesSearch =
-      !search ||
-      (p.name && p.name.toLowerCase().includes(search.toLowerCase())) ||
-      (p.id && p.id.toLowerCase().includes(search.toLowerCase()));
-    const matchesDept =
-      !departmentFilter || (p.department || "") === departmentFilter;
-    return matchesSearch && matchesDept;
-  });
-
-  const sortedPersons = [...filteredPersons].sort((a, b) => {
-    // Always prioritize present persons first
-    try {
-      const aPresent = !!(
-        presenceMap &&
-        presenceMap[a.id] &&
-        presenceMap[a.id].present
-      );
-      const bPresent = !!(
-        presenceMap &&
-        presenceMap[b.id] &&
-        presenceMap[b.id].present
-      );
-      if (aPresent !== bPresent) return aPresent ? -1 : 1;
-
-      // If both present, sort by earliest attendance time (firstScan) ascending
-      if (aPresent && bPresent) {
-        const aTime =
-          presenceMap[a.id] && presenceMap[a.id].firstScan
-            ? new Date(presenceMap[a.id].firstScan).getTime()
-            : Infinity;
-        const bTime =
-          presenceMap[b.id] && presenceMap[b.id].firstScan
-            ? new Date(presenceMap[b.id].firstScan).getTime()
-            : Infinity;
-        if (aTime !== bTime) return aTime - bTime; // earlier (smaller) first
-      }
-    } catch (e) {}
-
-    // Within the same group (both absent or both present with same time), apply sortKey/sortOrder
-    try {
-      let aVal, bVal;
-      if (sortKey === "created_at") {
-        aVal = new Date(a.created_at).getTime() || 0;
-        bVal = new Date(b.created_at).getTime() || 0;
-      } else if (sortKey === "name") {
-        aVal = (a.name || "").toLowerCase();
-        bVal = (b.name || "").toLowerCase();
-      } else if (sortKey === "department") {
-        aVal = (a.department || "").toLowerCase();
-        bVal = (b.department || "").toLowerCase();
-      } else {
-        aVal = (a[sortKey] || "").toString().toLowerCase();
-        bVal = (b[sortKey] || "").toString().toLowerCase();
-      }
-
-      if (typeof aVal === "number" && typeof bVal === "number") {
-        return sortOrder === "asc" ? aVal - bVal : bVal - aVal;
-      }
-      if (aVal < bVal) return sortOrder === "asc" ? -1 : 1;
-      if (aVal > bVal) return sortOrder === "asc" ? 1 : -1;
-    } catch (e) {}
-    return 0;
-  });
-
-  const currentRecords = sortedPersons;
+  // Persons list is already filtered, sorted (present-today first), and paginated server-side
+  const currentRecords = persons;
+  const startIndex = (currentPage - 1) * itemsPerPage;
 
   // Export to Excel
   const handleSyncDahuaPersons = async () => {
@@ -1784,10 +1739,7 @@ export default function PersonsTable() {
       }
 
       try {
-        const { data: refreshedPersons, error: refreshError } = await supabase
-          .from("persons")
-          .select("*");
-        if (!refreshError) setPersons(refreshedPersons || []);
+        await loadPersonsPage({ silent: true });
       } catch (refreshErr) {}
 
       const count = data?.count || 0;
@@ -1850,44 +1802,62 @@ export default function PersonsTable() {
     }
   };
 
-  const handleExportExcel = () => {
-    if (!Array.isArray(sortedPersons) || sortedPersons.length === 0) return;
-    const exportData = sortedPersons.map((row) => ({
-      "Person ID": row.id,
-      "Full Name": row.name || "",
-      Department: row.department || "",
-      "Phone Number": row.phone_number || "",
-      Address: row.address || "",
-      Email: row.email || "",
-      Gender: row.sex || "",
-      "Registered At": row.created_at
-        ? new Date(row.created_at).toLocaleString()
-        : "",
-      "SSS No.": row.sss || "",
-      "Pag-IBIG No.": row.pag_ibig || "",
-      "PhilHealth No.": row.philhealth || "",
-      "Cash Advance (₱)": row.cash_advance || 0,
-    }));
-    if (exportData.length === 0) return;
-    const ws = XLSX.utils.json_to_sheet(exportData);
-
-    const colWidths = Object.keys(exportData[0]).map((key) => {
-      let maxLen = key ? String(key).length : 10;
-      exportData.forEach((row) => {
-        const val = row[key];
-        if (val !== undefined && val !== null) {
-          const len = String(val).length;
-          if (len > maxLen) maxLen = len;
-        }
+  const handleExportExcel = async () => {
+    if (exportingPersons || totalPersons === 0) return;
+    setExportingPersons(true);
+    try {
+      const res = await fetchPersonsPage({
+        search: debouncedSearch,
+        department: departmentFilter,
+        showArchived,
+        sortKey,
+        sortOrder,
+        today: getLocalTodayKey(),
+        isExport: true,
       });
-      return { wch: Math.max(maxLen + 4, 14) };
-    });
-    ws["!cols"] = colWidths;
-    if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+      const rowsToExport = Array.isArray(res.data) ? res.data : [];
+      if (rowsToExport.length === 0) return;
+      const exportData = rowsToExport.map((row) => ({
+        "Person ID": row.id,
+        "Full Name": row.name || "",
+        Department: row.department || "",
+        "Phone Number": row.phone_number || "",
+        Address: row.address || "",
+        Email: row.email || "",
+        Gender: row.sex || "",
+        "Registered At": row.created_at
+          ? new Date(row.created_at).toLocaleString()
+          : "",
+        "SSS No.": row.sss || "",
+        "Pag-IBIG No.": row.pag_ibig || "",
+        "PhilHealth No.": row.philhealth || "",
+        "Cash Advance (₱)": row.cash_advance || 0,
+      }));
+      if (exportData.length === 0) return;
+      const ws = XLSX.utils.json_to_sheet(exportData);
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Registered Persons");
-    XLSX.writeFile(wb, "persons.xlsx");
+      const colWidths = Object.keys(exportData[0]).map((key) => {
+        let maxLen = key ? String(key).length : 10;
+        exportData.forEach((row) => {
+          const val = row[key];
+          if (val !== undefined && val !== null) {
+            const len = String(val).length;
+            if (len > maxLen) maxLen = len;
+          }
+        });
+        return { wch: Math.max(maxLen + 4, 14) };
+      });
+      ws["!cols"] = colWidths;
+      if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Registered Persons");
+      XLSX.writeFile(wb, "persons.xlsx");
+    } catch (exportErr) {
+      console.error("Failed to export persons:", exportErr);
+    } finally {
+      setExportingPersons(false);
+    }
   };
 
   return (
@@ -2154,6 +2124,74 @@ export default function PersonsTable() {
           })
         )}
       </div>
+
+      {/* Pagination Footer */}
+      {totalPersons > 0 && (
+        <div className="flex flex-wrap justify-between items-center mt-5 py-3.5 px-5 bg-white rounded-xl border border-[#edf2ee] shadow-sm gap-2">
+          <div className="text-gray-500 text-sm">
+            Showing{" "}
+            <strong className="text-gray-700">{startIndex + 1}</strong> to{" "}
+            <strong className="text-gray-700">
+              {Math.min(startIndex + itemsPerPage, totalPersons)}
+            </strong>{" "}
+            of <strong className="text-gray-700">{totalPersons}</strong>{" "}
+            {showArchived ? "archived" : "active"} persons
+            {loadingPage && (
+              <span className="ml-2 text-xs text-gray-400">Loading...</span>
+            )}
+          </div>
+          <div className="flex gap-1.5 items-center">
+            <button
+              type="button"
+              className="flex items-center justify-center min-w-[32px] h-8 px-1.5 rounded-lg border border-gray-300 bg-white text-gray-600 text-sm font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              disabled={currentPage === 1}
+            >
+              &lt;
+            </button>
+            {Array.from({ length: totalPages }, (_, i) => i + 1)
+              .filter(
+                (p) =>
+                  p === 1 ||
+                  p === totalPages ||
+                  Math.abs(currentPage - p) <= 1,
+              )
+              .map((p, idx, arr) => {
+                const btn = (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`flex items-center justify-center min-w-[32px] h-8 px-1.5 rounded-lg border text-sm font-semibold cursor-pointer ${
+                      p === currentPage
+                        ? "bg-[#237227] text-white border-[#237227]"
+                        : "bg-white text-gray-600 border-gray-300 hover:bg-gray-100"
+                    }`}
+                    onClick={() => setCurrentPage(p)}
+                  >
+                    {p}
+                  </button>
+                );
+                if (idx > 0 && arr[idx] - arr[idx - 1] > 1) {
+                  return (
+                    <div key={`group-${p}`} className="flex items-center gap-1.5">
+                      <span className="text-gray-400 px-0.5">...</span>
+                      {btn}
+                    </div>
+                  );
+                }
+                return btn;
+              })}
+            <button
+              type="button"
+              className="flex items-center justify-center min-w-[32px] h-8 px-1.5 rounded-lg border border-gray-300 bg-white text-gray-600 text-sm font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              disabled={currentPage === totalPages}
+            >
+              &gt;
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Add Person Modal (Web Admin Only) */}
       {showAddModal && !isMobile && (

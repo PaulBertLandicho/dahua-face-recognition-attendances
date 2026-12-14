@@ -1,5 +1,3 @@
-import PersonRegistration from "./AdminPage/PersonRegistration";
-import PayrollPage from "./AdminPage/PayrollPage";
 // App.js
 import {
   Routes,
@@ -8,7 +6,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useLoading } from "./LoadingContext";
 import { supabase } from "./mysqlClient";
 import {
@@ -18,23 +16,9 @@ import {
   clearStoredSession,
 } from "./utils/authSession";
 
-import AdminLogin from "./AdminPage/AdminLogin";
-import DefaultLanding from "./CameraAttendance/DefaultLanding";
-import UserAttendanceScanner from "./CameraAttendance/UserAttendanceScanner";
 import { FiLogIn } from "react-icons/fi";
-import Dashboard from "./AdminPage/Dashboard";
-import ReleasedHistoryPayroll from "./AdminPage/ReleasedHistoryPayroll";
-import ReleasedPayrollLogs from "./AdminPage/ReleasedPayrollLogs";
-import AdminSettings from "./AdminPage/AdminSettings";
-import AttendanceTable from "./AdminPage/AttendanceTable";
-import FieldAttendanceTable from "./AdminPage/FieldAttendanceTable";
 import AdminSidebar from "./AdminPage/AdminSidebar";
-import DepartmentRates from "./AdminPage/DepartmentRates";
-import PersonsTable from "./AdminPage/PersonsTable";
 import StaffLoginModal from "./AdminPage/StaffLoginModal";
-import DeviceMonitoring from "./AdminPage/DeviceMonitoring";
-import AccountSettings from "./AdminPage/AccountSettings";
-import ThirteenthMonthPage from "./AdminPage/ThirteenthMonthPage";
 import {
   ADMIN_ROLE,
   STAFF_ROLES,
@@ -43,6 +27,24 @@ import {
   hasAllowedRole,
 } from "./utils/authRoles";
 import { checkIsMobileDevice } from "./utils/deviceUtils";
+
+// Route-level code splitting (React.lazy) — each page bundle loads on demand
+const DefaultLanding = lazy(() => import("./CameraAttendance/DefaultLanding"));
+const UserAttendanceScanner = lazy(() => import("./CameraAttendance/UserAttendanceScanner"));
+const AdminLogin = lazy(() => import("./AdminPage/AdminLogin"));
+const Dashboard = lazy(() => import("./AdminPage/Dashboard"));
+const AttendanceTable = lazy(() => import("./AdminPage/AttendanceTable"));
+const FieldAttendanceTable = lazy(() => import("./AdminPage/FieldAttendanceTable"));
+const PayrollPage = lazy(() => import("./AdminPage/PayrollPage"));
+const ThirteenthMonthPage = lazy(() => import("./AdminPage/ThirteenthMonthPage"));
+const PersonsTable = lazy(() => import("./AdminPage/PersonsTable"));
+const PersonRegistration = lazy(() => import("./AdminPage/PersonRegistration"));
+const DepartmentRates = lazy(() => import("./AdminPage/DepartmentRates"));
+const ReleasedHistoryPayroll = lazy(() => import("./AdminPage/ReleasedHistoryPayroll"));
+const ReleasedPayrollLogs = lazy(() => import("./AdminPage/ReleasedPayrollLogs"));
+const AdminSettings = lazy(() => import("./AdminPage/AdminSettings"));
+const DeviceMonitoring = lazy(() => import("./AdminPage/DeviceMonitoring"));
+const AccountSettings = lazy(() => import("./AdminPage/AccountSettings"));
 
 function ProtectedRoute({ session, allowedRoles = STAFF_ROLES, children }) {
   return hasAllowedRole(session, allowedRoles) ? (
@@ -181,6 +183,13 @@ function App() {
           </div>
         )}
 
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center min-h-[60vh] text-gray-500 text-sm font-medium">
+              Loading page...
+            </div>
+          }
+        >
         <Routes>
           <Route
             path="/"
@@ -491,6 +500,7 @@ function App() {
             }
           />
         </Routes>
+        </Suspense>
         <StaffLoginModal
           open={showStaffLogin}
           onClose={() => setShowStaffLogin(false)}

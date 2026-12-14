@@ -4,7 +4,7 @@
 // department inclusion/exclusion controls, 12-month breakdown modal, release locking,
 // PDF payslips, and Excel export.
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Swal from "sweetalert2";
 import * as XLSX from "xlsx";
 import {
@@ -26,6 +26,7 @@ import {
 import { MdAccountBalanceWallet } from "react-icons/md";
 import { supabase } from "../mysqlClient";
 import { getStoredSession } from "../utils/authSession";
+import { fetchThirteenthMonthYearData } from "../utils/adminLazyApi";
 import {
   MIN_THIRTEENTH_MONTH_YEAR,
   computeThirteenthMonthRecords,
@@ -127,40 +128,58 @@ export default function ThirteenthMonthPage() {
     });
   }, []);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [personsRes, deptRes, payrollRes, payoutsRes] = await Promise.all([
-        supabase
-          .from("persons")
-          .select("id, name, department, daily_rate, role, archived")
-          .limit(5000),
-        supabase.from("department_rates").select("department, daily_rate").limit(500),
-        supabase
-          .from("payroll_periods")
-          .select("id, person_id, period, days_present, daily_rate, released")
-          .limit(10000),
-        supabase
-          .from("thirteenth_month_payouts")
-          .select("*")
-          .eq("year", selectedYear)
-          .limit(5000),
-      ]);
+  const yearCacheRef = useRef(new Map());
+  const metaLoadedRef = useRef(false);
+  const abortRef = useRef(null);
 
-      setPersons(Array.isArray(personsRes.data) ? personsRes.data : []);
-      setDeptRates(Array.isArray(deptRes.data) ? deptRes.data : []);
-      setPayrollPeriods(Array.isArray(payrollRes.data) ? payrollRes.data : []);
-      setReleasedPayouts(Array.isArray(payoutsRes.data) ? payoutsRes.data : []);
-    } catch (err) {
-      console.error("Error loading 13th month pay data:", err);
-      showToast(err.message || "Failed to load 13th month pay data.", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedYear, showToast]);
+  const fetchData = useCallback(
+    async ({ forceReload = true } = {}) => {
+      const targetYear = selectedYear;
+      if (!forceReload && metaLoadedRef.current && yearCacheRef.current.has(targetYear)) {
+        const cached = yearCacheRef.current.get(targetYear);
+        setPayrollPeriods(cached.payrollPeriods);
+        setReleasedPayouts(cached.releasedPayouts);
+        setLoading(false);
+        return;
+      }
+
+      if (abortRef.current) abortRef.current.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setLoading(true);
+      try {
+        const needMeta = !metaLoadedRef.current || forceReload;
+        const res = await fetchThirteenthMonthYearData(
+          { year: targetYear, includeMeta: needMeta },
+          { signal: controller.signal }
+        );
+        if (res.meta) {
+          setPersons(Array.isArray(res.meta.persons) ? res.meta.persons : []);
+          setDeptRates(Array.isArray(res.meta.departmentRates) ? res.meta.departmentRates : []);
+          metaLoadedRef.current = true;
+        }
+        const pp = Array.isArray(res.payrollPeriods) ? res.payrollPeriods : [];
+        const payouts = Array.isArray(res.releasedPayouts) ? res.releasedPayouts : [];
+        yearCacheRef.current.set(targetYear, { payrollPeriods: pp, releasedPayouts: payouts });
+        setPayrollPeriods(pp);
+        setReleasedPayouts(payouts);
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        console.error("Error loading 13th month pay data:", err);
+        showToast(err.message || "Failed to load 13th month pay data.", "error");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [selectedYear, showToast]
+  );
 
   useEffect(() => {
-    fetchData();
+    fetchData({ forceReload: false });
+    return () => {
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, [fetchData]);
 
   // All distinct department names from department_rates + persons

@@ -33,6 +33,25 @@ import {
 } from "react-icons/fi";
 
 import { supabase } from "../mysqlClient";
+import {
+  fetchPayrollPeriodData,
+  syncPayrollPeriodRows,
+} from "../utils/payrollApi";
+
+function hasPayrollRowChanged(dbRow, payload) {
+  if (!dbRow || !dbRow.id) return true;
+  const numDiff = (a, b) => Math.abs(Number(a ?? 0) - Number(b ?? 0)) > 0.005;
+  return (
+    numDiff(dbRow.days_present, payload.days_present) ||
+    numDiff(dbRow.daily_rate, payload.daily_rate) ||
+    numDiff(dbRow.late_penalty, payload.late_penalty) ||
+    Number(dbRow.late_count ?? 0) !== Number(payload.late_count ?? 0) ||
+    numDiff(dbRow.gross, payload.gross) ||
+    numDiff(dbRow.total_late_deduction, payload.total_late_deduction) ||
+    numDiff(dbRow.total_deductions, payload.total_deductions) ||
+    numDiff(dbRow.net, payload.net)
+  );
+}
 
 const MONTH_NAMES = [
   "January",
@@ -188,10 +207,19 @@ export default function PayrollPage() {
   const [selected, setSelected] = useState(null);
   const [showPayslip, setShowPayslip] = useState(false);
 
-  // Raw cached datasets so changing date range recalculates instantly without re-fetching
+  // Cached reference metadata & per-cutoff lazy-loaded datasets
   const [rawAttendance, setRawAttendance] = useState([]);
   const rawAttendanceRef = useRef([]);
   const otCalcSeqRef = useRef(0);
+  const periodCacheRef = useRef(new Map());
+  const periodAbortRef = useRef(null);
+  const periodLoadSeqRef = useRef(0);
+  const metaRef = useRef({
+    persons: [],
+    deptRates: [],
+    settings: {},
+    holidays: [],
+  });
   const [rawPersons, setRawPersons] = useState([]);
   const [rawDeptRates, setRawDeptRates] = useState([]);
   const [rawSettings, setRawSettings] = useState({});
@@ -202,6 +230,7 @@ export default function PayrollPage() {
   // Period state
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isRecalculating, setIsRecalculating] = useState(false);
   const [releasingAll, setReleasingAll] = useState(false);
   const [openPickers, setOpenPickers] = useState({ from: false, to: false });
@@ -280,39 +309,6 @@ export default function PayrollPage() {
     search: <FiSearch />,
     download: <FiDownload />,
     eye: <FiEye />,
-  };
-
-  // Helper to determine the initial default cutoff period based on latest attendance or today
-  const getDefaultPeriod = (attList) => {
-    let refDate = new Date();
-    if (attList && attList.length > 0) {
-      const latestTimestamp = attList.reduce((max, a) => {
-        const t = new Date(a.device_time).getTime();
-        return t > max ? t : max;
-      }, 0);
-      if (latestTimestamp > 0) {
-        refDate = new Date(latestTimestamp);
-      }
-    }
-    const year = refDate.getFullYear();
-    const month = refDate.getMonth();
-    const day = refDate.getDate();
-    const pad = (n) => String(n).padStart(2, "0");
-    const yStr = String(year);
-    const mStr = pad(month + 1);
-
-    if (day <= 15) {
-      return {
-        start: `${yStr}-${mStr}-01`,
-        end: `${yStr}-${mStr}-15`,
-      };
-    } else {
-      const lastDay = new Date(year, month + 1, 0).getDate();
-      return {
-        start: `${yStr}-${mStr}-16`,
-        end: `${yStr}-${mStr}-${pad(lastDay)}`,
-      };
-    }
   };
 
   // Compute payroll for all persons for the chosen date range [sDate, eDate]
@@ -693,68 +689,22 @@ export default function PayrollPage() {
             absentCount = 0;
           }
 
-          // DB sync with payroll_periods table
-          let dbRow = payrollDbByKey.get(`${person.id}|${periodStr}`) || null;
-          if (dbRow && !dbRow.released) {
-            const payload = {
-              days_present: basePayroll.daysPresent,
-              daily_rate: Number(basePayroll.dailyRate ?? 0),
-              late_penalty: Number(person.late_penalty || 0),
-              late_count: lateCount,
-              gross: basePayroll.gross,
-              total_late_deduction: totalLateDeduction,
-              total_deductions: totalDeductions,
-              net,
-            };
-            try {
-              const { data: updated, error: updErr } = await supabase
-                .from("payroll_periods")
-                .update(payload)
-                .eq("id", dbRow.id)
-                .select()
-                .single();
-              if (!updErr && updated) dbRow = updated;
-            } catch (e) {
-              console.error("Error updating payroll_periods", e);
-            }
-          } else if (!dbRow) {
-            const payload = {
-              person_id: person.id,
-              period: periodStr,
-              days_present: basePayroll.daysPresent,
-              daily_rate: Number(basePayroll.dailyRate ?? 0),
-              late_penalty: Number(person.late_penalty || 0),
-              late_count: lateCount,
-              gross: basePayroll.gross,
-              total_late_deduction: totalLateDeduction,
-              total_deductions: totalDeductions,
-              net,
-              released: false,
-            };
-            try {
-              const { data: upserted, error: upsertErr } = await supabase
-                .from("payroll_periods")
-                .upsert([payload], { onConflict: ["person_id", "period"] })
-                .select()
-                .single();
-              if (upsertErr) {
-                const { data: inserted, error: insertError } = await supabase
-                  .from("payroll_periods")
-                  .insert([payload])
-                  .select()
-                  .single();
-                dbRow =
-                  !insertError && inserted
-                    ? inserted
-                    : { id: null, released: false };
-              } else {
-                dbRow = upserted;
-              }
-            } catch (e) {
-              console.error("Error upserting/inserting payroll_periods", e);
-              dbRow = { id: null, released: false };
-            }
-          }
+          // Check whether payroll_periods row is missing or changed (deferred to single batch sync)
+          const dbRow = payrollDbByKey.get(`${person.id}|${periodStr}`) || null;
+          const syncPayload = {
+            person_id: person.id,
+            period: periodStr,
+            days_present: basePayroll.daysPresent,
+            daily_rate: Number(basePayroll.dailyRate ?? 0),
+            late_penalty: Number(person.late_penalty || 0),
+            late_count: lateCount,
+            gross: basePayroll.gross,
+            total_late_deduction: totalLateDeduction,
+            total_deductions: totalDeductions,
+            net,
+          };
+          const needsDbSync =
+            (!dbRow || (!dbRow.released && hasPayrollRowChanged(dbRow, syncPayload)));
 
           return {
             personId: person.id,
@@ -777,142 +727,221 @@ export default function PayrollPage() {
             released: !!dbRow?.released,
             dbId: dbRow?.id || null,
             absentCount,
+            _syncRow: needsDbSync
+              ? { ...(dbRow?.id ? { id: dbRow.id } : {}), ...syncPayload }
+              : null,
           };
         }),
       );
 
-      return results.filter(Boolean);
+      const validResults = results.filter(Boolean);
+      const dirtyRows = validResults.map((r) => r._syncRow).filter(Boolean);
+
+      if (dirtyRows.length > 0) {
+        try {
+          const syncRes = await syncPayrollPeriodRows(periodStr, dirtyRows);
+          const syncedList = Array.isArray(syncRes?.payrollPeriods)
+            ? syncRes.payrollPeriods
+            : [];
+          if (syncedList.length > 0) {
+            const syncedByPerson = new Map(
+              syncedList.map((row) => [String(row.person_id), row]),
+            );
+            validResults.forEach((entry) => {
+              const updated = syncedByPerson.get(String(entry.personId));
+              if (updated) {
+                entry.dbId = updated.id || entry.dbId;
+                entry.released = !!updated.released;
+              }
+            });
+            // Keep period cache in sync with updated payroll_periods rows
+            const cached = periodCacheRef.current.get(periodStr);
+            if (cached) {
+              const mergedByPerson = new Map(
+                (cached.payrollPeriodsDb || []).map((row) => [String(row.person_id), row]),
+              );
+              syncedList.forEach((row) => mergedByPerson.set(String(row.person_id), row));
+              const mergedRows = Array.from(mergedByPerson.values());
+              periodCacheRef.current.set(periodStr, {
+                ...cached,
+                payrollPeriodsDb: mergedRows,
+              });
+              setRawPayrollDb(mergedRows);
+            }
+          }
+        } catch (syncErr) {
+          console.error("Batch payroll_periods sync error:", syncErr);
+        }
+      }
+
+      return validResults.map(({ _syncRow, ...rest }) => rest);
     },
     [],
   );
 
-  // Recalculate helper using stored raw data
+  // Lazy-load cutoff data (with in-memory period cache) and recalculate
   const triggerRecalculate = useCallback(
-    async (sDate, eDate) => {
+    async (sDate, eDate, { forceReload = false } = {}) => {
       if (!sDate || !eDate) return;
+      const periodKey = `${sDate}_to_${eDate}`;
+      const seq = ++periodLoadSeqRef.current;
+
+      if (periodAbortRef.current) {
+        periodAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      periodAbortRef.current = controller;
+
       setIsRecalculating(true);
       try {
+        let bundle = !forceReload ? periodCacheRef.current.get(periodKey) : null;
+        if (!bundle) {
+          const res = await fetchPayrollPeriodData(
+            { startDate: sDate, endDate: eDate, includeMeta: false },
+            { signal: controller.signal },
+          );
+          if (seq !== periodLoadSeqRef.current) return;
+          bundle = {
+            attendance: Array.isArray(res.attendance) ? res.attendance : [],
+            payrollPeriodsDb: Array.isArray(res.payrollPeriods)
+              ? res.payrollPeriods.filter(Boolean)
+              : [],
+            expenses: Array.isArray(res.expenses) ? res.expenses : [],
+          };
+          periodCacheRef.current.set(periodKey, bundle);
+        }
+
+        if (seq !== periodLoadSeqRef.current) return;
+
+        rawAttendanceRef.current = bundle.attendance;
+        setRawAttendance(bundle.attendance);
+        setRawPayrollDb(bundle.payrollPeriodsDb);
+        setRawExpenses(bundle.expenses);
+
+        const {
+          persons: personsData,
+          deptRates: deptData,
+          settings: settingsData,
+          holidays: holidaysData,
+        } = metaRef.current;
+
         const computed = await computePayrollForPeriod(
           sDate,
           eDate,
-          rawAttendance,
-          rawPersons,
-          rawDeptRates,
-          rawSettings,
-          rawPayrollDb,
-          rawHolidays,
-          rawExpenses,
+          bundle.attendance,
+          personsData,
+          deptData,
+          settingsData,
+          bundle.payrollPeriodsDb,
+          holidaysData,
+          bundle.expenses,
           false,
         );
+        if (seq !== periodLoadSeqRef.current) return;
         setPayrollPeriods(computed);
       } catch (err) {
-        console.error("Failed to recalculate payroll for period:", err);
+        if (err?.name === "AbortError") return;
+        console.error("Failed to lazy-load payroll for period:", err);
       } finally {
-        setIsRecalculating(false);
+        if (seq === periodLoadSeqRef.current) {
+          setIsRecalculating(false);
+        }
       }
     },
-    [
-      computePayrollForPeriod,
-      rawAttendance,
-      rawPersons,
-      rawDeptRates,
-      rawSettings,
-      rawPayrollDb,
-      rawHolidays,
-      rawExpenses,
-    ],
+    [computePayrollForPeriod],
   );
 
-  // Initial load
+  // Initial load — fetches ONLY lightweight metadata + the active cutoff period in 1 request
   useEffect(() => {
-    async function fetchData() {
-      const [
-        attRes,
-        personsRes,
-        deptRes,
-        settingsRes,
-        payrollRes,
-        holidaysRes,
-        expensesRes,
-      ] = await Promise.all([
-        (function () {
-          const cutoff = new Date();
-          cutoff.setMonth(cutoff.getMonth() - 6);
-          return supabase
-            .from("attendance")
-            .select(
-              "id, person_id, name, event, method, device_time, status, ot_status, archived",
-            )
-            .gte("device_time", cutoff.toISOString());
-        })(),
-        supabase
-          .from("persons")
-          .select(
-            "id, name, department, daily_rate, late_penalty, sss, pag_ibig, philhealth, cash_advance, registration_photo",
-          ),
-        supabase.from("department_rates").select("*"),
-        supabase.from("settings").select("*").eq("id", 1).maybeSingle(),
-        supabase.from("payroll_periods").select("*").limit(5000),
-        supabase.from("holidays").select("*").limit(5000),
-        supabase.from("expenses").select("*").limit(10000),
-      ]);
+    const controller = new AbortController();
+    periodAbortRef.current = controller;
+    const seq = ++periodLoadSeqRef.current;
 
-      const attData = Array.isArray(attRes.data) ? attRes.data : [];
-      const personsData = Array.isArray(personsRes.data) ? personsRes.data : [];
-      const deptData = deptRes.data || [];
-      const settingsData = settingsRes.data || {};
-      const holidaysData = holidaysRes.data || [];
-      const expensesData = Array.isArray(expensesRes.data)
-        ? expensesRes.data
-        : [];
-      const payrollDb = Array.isArray(payrollRes.data)
-        ? payrollRes.data.filter(Boolean)
-        : [];
+    async function fetchInitialPeriod() {
+      setIsInitialLoading(true);
+      try {
+        const res = await fetchPayrollPeriodData(
+          { includeMeta: true },
+          { signal: controller.signal },
+        );
+        if (seq !== periodLoadSeqRef.current) return;
 
-      if (attRes.error)
-        console.error("Payroll attendance query failed:", attRes.error);
-      if (personsRes.error)
-        console.error("Payroll persons query failed:", personsRes.error);
-      if (settingsRes.error)
-        console.error("Payroll settings query failed:", settingsRes.error);
+        const meta = res.meta || {};
+        const personsData = Array.isArray(meta.persons) ? meta.persons : [];
+        const deptData = Array.isArray(meta.departmentRates) ? meta.departmentRates : [];
+        const settingsData = meta.settings || {};
+        const holidaysData = Array.isArray(meta.holidays) ? meta.holidays : [];
 
-      // Cache raw data in state
-      rawAttendanceRef.current = attData;
-      setRawAttendance(attData);
-      setRawPersons(personsData);
-      setRawDeptRates(deptData);
-      setRawSettings(settingsData);
-      setRawHolidays(holidaysData);
-      setRawExpenses(expensesData);
-      setRawPayrollDb(payrollDb);
+        const attData = Array.isArray(res.attendance) ? res.attendance : [];
+        const payrollDb = Array.isArray(res.payrollPeriods)
+          ? res.payrollPeriods.filter(Boolean)
+          : [];
+        const expensesData = Array.isArray(res.expenses) ? res.expenses : [];
 
-      setPersons(personsData);
-      setDeptRates(deptData);
-      setSettings(settingsData);
-      setHolidays(holidaysData);
+        const resolvedStart = res.period?.startDate || "";
+        const resolvedEnd = res.period?.endDate || "";
+        const periodKey = `${resolvedStart}_to_${resolvedEnd}`;
 
-      // Initialize default cutoff period based on attendance/current date
-      const defaultPeriod = getDefaultPeriod(attData);
-      setStartDate(defaultPeriod.start);
-      setEndDate(defaultPeriod.end);
+        metaRef.current = {
+          persons: personsData,
+          deptRates: deptData,
+          settings: settingsData,
+          holidays: holidaysData,
+        };
 
-      // Compute payroll for this default period
-      const computed = await computePayrollForPeriod(
-        defaultPeriod.start,
-        defaultPeriod.end,
-        attData,
-        personsData,
-        deptData,
-        settingsData,
-        payrollDb,
-        holidaysData,
-        expensesData,
-        false,
-      );
-      setPayrollPeriods(computed);
+        if (resolvedStart && resolvedEnd) {
+          periodCacheRef.current.set(periodKey, {
+            attendance: attData,
+            payrollPeriodsDb: payrollDb,
+            expenses: expensesData,
+          });
+        }
+
+        rawAttendanceRef.current = attData;
+        setRawAttendance(attData);
+        setRawPersons(personsData);
+        setRawDeptRates(deptData);
+        setRawSettings(settingsData);
+        setRawHolidays(holidaysData);
+        setRawExpenses(expensesData);
+        setRawPayrollDb(payrollDb);
+
+        setPersons(personsData);
+        setDeptRates(deptData);
+        setSettings(settingsData);
+        setHolidays(holidaysData);
+
+        setStartDate(resolvedStart);
+        setEndDate(resolvedEnd);
+
+        const computed = await computePayrollForPeriod(
+          resolvedStart,
+          resolvedEnd,
+          attData,
+          personsData,
+          deptData,
+          settingsData,
+          payrollDb,
+          holidaysData,
+          expensesData,
+          false,
+        );
+        if (seq !== periodLoadSeqRef.current) return;
+        setPayrollPeriods(computed);
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        console.error("Failed to load initial payroll period:", err);
+      } finally {
+        if (seq === periodLoadSeqRef.current) {
+          setIsInitialLoading(false);
+        }
+      }
     }
 
-    fetchData();
+    fetchInitialPeriod();
+    return () => {
+      controller.abort();
+    };
   }, [computePayrollForPeriod]);
 
   // Quick Preset Selection Handlers
@@ -1058,7 +1087,7 @@ export default function PayrollPage() {
       );
       return;
     }
-    triggerRecalculate(startDate, endDate);
+    triggerRecalculate(startDate, endDate, { forceReload: true });
   };
 
   // Format a period string like '2026-04-07_to_2026-04-21' into
@@ -1274,6 +1303,21 @@ export default function PayrollPage() {
         console.warn("Release history snapshot notice:", histErr);
       }
 
+      const cachedPeriod = periodCacheRef.current.get(periodStr);
+      if (cachedPeriod) {
+        const updatedDb = (cachedPeriod.payrollPeriodsDb || []).some(
+          (row) => String(row.person_id) === String(personId) && row.period === periodStr
+        )
+          ? cachedPeriod.payrollPeriodsDb.map((row) =>
+              String(row.person_id) === String(personId) && row.period === periodStr
+                ? { ...row, id: targetId || row.id, released: true }
+                : row
+            )
+          : [...(cachedPeriod.payrollPeriodsDb || []), { ...payload, id: targetId, released: true }];
+        periodCacheRef.current.set(periodStr, { ...cachedPeriod, payrollPeriodsDb: updatedDb });
+        setRawPayrollDb(updatedDb);
+      }
+
       setPayrollPeriods((prev) =>
         prev.map((item) =>
           item.personId === personId && item.period === periodStr
@@ -1458,6 +1502,17 @@ export default function PayrollPage() {
     }
 
     setReleasingAll(false);
+    const cachedBatchPeriod = periodCacheRef.current.get(periodStr);
+    if (cachedBatchPeriod) {
+      const updatedBatchDb = (cachedBatchPeriod.payrollPeriodsDb || []).map((row) =>
+        row.period === periodStr ? { ...row, released: true } : row
+      );
+      periodCacheRef.current.set(periodStr, {
+        ...cachedBatchPeriod,
+        payrollPeriodsDb: updatedBatchDb,
+      });
+      setRawPayrollDb(updatedBatchDb);
+    }
     setPayrollPeriods((prev) =>
       prev.map((item) =>
         item.period === periodStr ? { ...item, released: true } : item
@@ -1554,7 +1609,17 @@ export default function PayrollPage() {
       };
       setSelectedExpensesRecord(updatedRecord);
 
-      // Update in payrollPeriods
+      // Update in payrollPeriods and period cache
+      const expPeriodKey = selectedExpensesRecord.period;
+      if (expPeriodKey) {
+        const cachedExp = periodCacheRef.current.get(expPeriodKey);
+        if (cachedExp) {
+          const nextExpenses = [...(cachedExp.expenses || []), newEntry];
+          periodCacheRef.current.set(expPeriodKey, { ...cachedExp, expenses: nextExpenses });
+          setRawExpenses(nextExpenses);
+        }
+      }
+
       setPayrollPeriods((prev) =>
         prev.map((item) => {
           if (
@@ -1628,6 +1693,16 @@ export default function PayrollPage() {
         },
       };
       setSelectedExpensesRecord(updatedRecord);
+
+      const delPeriodKey = selectedExpensesRecord.period;
+      if (delPeriodKey) {
+        const cachedDel = periodCacheRef.current.get(delPeriodKey);
+        if (cachedDel) {
+          const nextExpenses = (cachedDel.expenses || []).filter((e) => e.id !== expenseId);
+          periodCacheRef.current.set(delPeriodKey, { ...cachedDel, expenses: nextExpenses });
+          setRawExpenses(nextExpenses);
+        }
+      }
 
       setPayrollPeriods((prev) =>
         prev.map((item) => {
@@ -1706,6 +1781,14 @@ export default function PayrollPage() {
     );
     rawAttendanceRef.current = updatedAtt;
     setRawAttendance(updatedAtt);
+
+    if (startDate && endDate) {
+      const pKey = `${startDate}_to_${endDate}`;
+      const cached = periodCacheRef.current.get(pKey);
+      if (cached) {
+        periodCacheRef.current.set(pKey, { ...cached, attendance: updatedAtt });
+      }
+    }
 
     // Immediately update payrollPeriods.attendance & selected.detailedAttendance so closing/reopening the modal never loses status
     setPayrollPeriods((prev) =>
@@ -1822,13 +1905,18 @@ export default function PayrollPage() {
         );
       }
 
-      setRawPayrollDb((prev) =>
-        (prev || []).map((row) =>
+      setRawPayrollDb((prev) => {
+        const next = (prev || []).map((row) =>
           String(row.person_id) === String(person.id) && row.period === period
             ? { ...row, waive_early_in: newWaived ? 1 : 0, gross: newGross, net: newNet }
             : row,
-        ),
-      );
+        );
+        const cached = periodCacheRef.current.get(period);
+        if (cached) {
+          periodCacheRef.current.set(period, { ...cached, payrollPeriodsDb: next });
+        }
+        return next;
+      });
 
       const updatedPayroll = {
         ...payroll,
@@ -1910,13 +1998,18 @@ export default function PayrollPage() {
         );
       }
 
-      setRawPayrollDb((prev) =>
-        (prev || []).map((row) =>
+      setRawPayrollDb((prev) => {
+        const next = (prev || []).map((row) =>
           String(row.person_id) === String(person.id) && row.period === period
             ? { ...row, waive_overtime: newWaived ? 1 : 0, gross: newGross, net: newNet }
             : row,
-        ),
-      );
+        );
+        const cached = periodCacheRef.current.get(period);
+        if (cached) {
+          periodCacheRef.current.set(period, { ...cached, payrollPeriodsDb: next });
+        }
+        return next;
+      });
 
       const updatedPayroll = {
         ...payroll,
@@ -1977,6 +2070,33 @@ export default function PayrollPage() {
     }
 
     const pdfParamsList = [];
+    const activePeriodKey =
+      startDate && endDate
+        ? `${startDate}_to_${endDate}`
+        : (payrollPeriods[0]?.period || "");
+    const [activeStart, activeEnd] = activePeriodKey ? activePeriodKey.split("_to_") : ["", ""];
+
+    // Fetch cash advances for the entire cutoff period ONCE (instead of N queries inside loop)
+    const cashAdvancesByPerson = new Map();
+    if (activeStart && activeEnd) {
+      try {
+        const { data: periodCaData, error: caErr } = await supabase
+          .from("cash_advances")
+          .select("id, person_id, amount, created_at, note")
+          .gte("created_at", activeStart)
+          .lte("created_at", activeEnd)
+          .order("created_at", { ascending: true });
+        if (!caErr && Array.isArray(periodCaData)) {
+          periodCaData.forEach((row) => {
+            const key = String(row.person_id);
+            if (!cashAdvancesByPerson.has(key)) cashAdvancesByPerson.set(key, []);
+            cashAdvancesByPerson.get(key).push(row);
+          });
+        }
+      } catch (err) {
+        console.error("Error fetching period cash advances for bulk PDF:", err);
+      }
+    }
 
     for (const periodEntry of payrollPeriods) {
       try {
@@ -2054,20 +2174,16 @@ export default function PayrollPage() {
         try {
           if (person && period) {
             const [start, end] = period.split("_to_");
-            const { data: holidays, error } = await supabase
-              .from("holidays")
-              .select("*")
-              .gte("date", start)
-              .lte("date", end);
-            if (error) throw error;
             const personDept = String(person.department || "").toLowerCase().trim();
-            holidayDetails = (holidays || []).filter((h) => {
+            holidayDetails = (rawHolidays || []).filter((h) => {
+              const hd = formatYMD(h.date || h.holiday_date);
+              if (!hd || hd < start || hd > end) return false;
               const hDept = String(h.department || "").toLowerCase().trim();
               return !hDept || hDept === personDept;
             });
           }
         } catch (err) {
-          console.error("Error fetching holidays for bulk PDF:", err);
+          console.error("Error resolving holidays for bulk PDF:", err);
           holidayDetails = [];
         }
 
@@ -2129,31 +2245,12 @@ export default function PayrollPage() {
             .filter(Boolean);
         }
 
-        // Fetch cash advance entries for this person within the period (for accurate per-period deduction)
-        let cashAdvanceEntries = [];
-        let cashAdvanceTotalInPeriod = 0;
-        try {
-          if (person && period) {
-            const [start, end] = period.split("_to_");
-            const { data: caData, error: caErr } = await supabase
-              .from("cash_advances")
-              .select("id, amount, created_at, note")
-              .eq("person_id", person.id)
-              .gte("created_at", start)
-              .lte("created_at", end)
-              .order("created_at", { ascending: true });
-            if (caErr) throw caErr;
-            cashAdvanceEntries = caData || [];
-            cashAdvanceTotalInPeriod = cashAdvanceEntries.reduce(
-              (s, r) => s + Number(r.amount || 0),
-              0,
-            );
-          }
-        } catch (err) {
-          console.error("Error fetching cash advances for bulk PDF:", err);
-          cashAdvanceEntries = [];
-          cashAdvanceTotalInPeriod = 0;
-        }
+        // Reuse batch-fetched cash advance entries for this person within the period
+        const cashAdvanceEntries = cashAdvancesByPerson.get(String(person.id)) || [];
+        const cashAdvanceTotalInPeriod = cashAdvanceEntries.reduce(
+          (s, r) => s + Number(r.amount || 0),
+          0,
+        );
 
         const deductions = [
           { label: "SSS", value: person.sss ? Number(payroll.sss) : 0 },
@@ -2797,7 +2894,13 @@ export default function PayrollPage() {
               </tr>
             </thead>
             <tbody>
-              {currentRecords.length === 0 ? (
+              {isInitialLoading || isRecalculating ? (
+                <tr>
+                  <td colSpan={12} className="text-center py-16 px-5 text-gray-500 text-base">
+                    Loading payroll records...
+                  </td>
+                </tr>
+              ) : currentRecords.length === 0 ? (
                 <tr>
                   <td colSpan={12} className="text-center py-16 px-5 text-gray-500 text-base">
                     No payroll records found for this period.

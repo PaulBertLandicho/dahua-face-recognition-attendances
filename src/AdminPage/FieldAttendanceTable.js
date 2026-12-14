@@ -5,10 +5,14 @@ import * as XLSX from "xlsx";
 import Swal from "sweetalert2";
 import {
   formatAttendanceDateTime,
-  attendanceDateKey,
-  attendanceTimestamp,
 } from "../utils/attendanceTime";
 import { getStoredSession } from "../utils/authSession";
+import {
+  fetchFieldAttendancePage,
+  fetchFieldAttendanceDays,
+  fetchFieldAttendanceDayCards,
+  fetchFieldAttendanceExport,
+} from "../utils/attendanceApi";
 import {
   FiSearch,
   FiDownload,
@@ -57,20 +61,6 @@ function shiftDateKey(dateKey, deltaDays) {
   if (parts.length !== 3 || parts.some(Number.isNaN)) return "";
   const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
   return dt.toISOString().slice(0, 10);
-}
-
-function matchesDateFilter(deviceTime, selectedDate, datePreset) {
-  const rowKey = deviceTime ? attendanceDateKey(deviceTime) : "";
-  if (selectedDate) {
-    return rowKey === selectedDate;
-  }
-  if (!datePreset || datePreset === "all") return true;
-  if (!rowKey) return false;
-  const todayKey = getLocalTodayKey();
-  if (datePreset === "today") return rowKey === todayKey;
-  if (datePreset === "3d") return rowKey >= shiftDateKey(todayKey, -2);
-  if (datePreset === "7d") return rowKey >= shiftDateKey(todayKey, -6);
-  return true;
 }
 
 function formatDayGroupHeading(dateKey) {
@@ -1084,13 +1074,22 @@ function PhotoOverlayModal({ photoModal, onClose, onUpdatePhoto }) {
 }
 
 export default function FieldAttendanceTable() {
-  const [records, setRecords] = useState([]);
+  const [tableRecords, setTableRecords] = useState([]);
+  const [daySummaries, setDaySummaries] = useState([]);
+  const [totalItems, setTotalItems] = useState(0);
+  const [totalRecordCount, setTotalRecordCount] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [isPageLoading, setIsPageLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [dayCardsCache, setDayCardsCache] = useState({});
+  const [loadingDates, setLoadingDates] = useState({});
   const [persons, setPersons] = useState([]);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [eventFilter, setEventFilter] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
   const [selectedDate, setSelectedDate] = useState("");
-  const [datePreset, setDatePreset] = useState("all"); // 'all' | 'today' | '3d' | '7d'
+  const [datePreset, setDatePreset] = useState("all"); // 'today' | '3d' | '7d' | 'all'
   const [sortOrder, setSortOrder] = useState("desc");
   const [viewMode, setViewMode] = useState("cards"); // 'cards' (default) or 'table'
   const [expandedDates, setExpandedDates] = useState({});
@@ -1108,283 +1107,292 @@ export default function FieldAttendanceTable() {
   });
 
   const { setLoading } = useLoading();
+  const setLoadingRef = useRef(setLoading);
+  setLoadingRef.current = setLoading;
+  const abortControllerRef = useRef(null);
+  const requestSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const dayCardsCacheRef = useRef({});
+  dayCardsCacheRef.current = dayCardsCache;
+  const expandedDatesRef = useRef({});
+  expandedDatesRef.current = expandedDates;
 
-  const fetchData = useCallback(async (isManualRefresh = false) => {
-    try {
-      if (isManualRefresh) setRefreshing(true);
-      else setLoading(true);
+  // Debounce search text to avoid firing a server query on every keystroke
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
 
-      let { data: attData, error: attErr } = await supabase
-        .from("attendance")
-        .select("id, person_id, name, department, event, method, point, device_time, status, photo, archived, notes")
-        .order("device_time", { ascending: false });
+  // Reset to page 1 whenever filters, sort, or viewMode change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearch, eventFilter, departmentFilter, selectedDate, datePreset, sortOrder, viewMode]);
 
-      if (attErr && String(attErr?.message || "").includes("notes")) {
-        const fallback = await supabase
-          .from("attendance")
-          .select("id, person_id, name, department, event, method, point, device_time, status, photo, archived")
-          .order("device_time", { ascending: false });
-        attData = fallback.data;
-        attErr = fallback.error;
+  // Load persons reference metadata once on mount
+  useEffect(() => {
+    let active = true;
+    const loadPersons = async () => {
+      try {
+        const { data: personsData, error: personsErr } = await supabase
+          .from("persons")
+          .select("id, name, department, registration_photo");
+        if (personsErr) throw personsErr;
+        if (active) setPersons(personsData || []);
+      } catch (err) {
+        console.error("Error fetching persons for field attendance:", err);
       }
+    };
+    loadPersons();
+    return () => {
+      active = false;
+    };
+  }, []);
 
-      if (attErr) throw attErr;
+  const personsById = useMemo(() => {
+    const map = new Map();
+    for (const p of persons) {
+      map.set(String(p.id), p);
+    }
+    return map;
+  }, [persons]);
 
-      // Filter: Strictly ONLY render records with captured store image proofs (photo)
-      // Exclude terminal biometric "face" scans
-      const validRecords = (attData || []).filter((row) => {
-        const isFaceMethod = String(row.method || "").toLowerCase() === "face";
-        const hasStorePhoto = Boolean(row.photo);
-        return row.person_id && !row.archived && hasStorePhoto && !isFaceMethod;
+  const filterSignature = useMemo(
+    () => JSON.stringify([debouncedSearch, eventFilter, departmentFilter, sortOrder]),
+    [debouncedSearch, eventFilter, departmentFilter, sortOrder]
+  );
+
+  // Lazily fetch store photos + grouped cards ONLY for the requested expanded day(s)
+  const loadDayCards = useCallback(
+    async (dateKeys, { force = false } = {}) => {
+      const requested = Array.from(new Set((dateKeys || []).filter(Boolean)));
+      if (requested.length === 0) return;
+
+      const missing = force
+        ? requested
+        : requested.filter((d) => dayCardsCacheRef.current[`${filterSignature}|${d}`] === undefined);
+
+      if (missing.length === 0) return;
+
+      setLoadingDates((prev) => {
+        const next = { ...prev };
+        missing.forEach((d) => {
+          next[d] = true;
+        });
+        return next;
       });
 
-      setRecords(validRecords);
-
-      const { data: personsData, error: personsErr } = await supabase
-        .from("persons")
-        .select("id, name, department, registration_photo");
-
-      if (personsErr) throw personsErr;
-      setPersons(personsData || []);
-
-      if (isManualRefresh) {
+      try {
+        const res = await fetchFieldAttendanceDayCards({
+          dates: missing,
+          search: debouncedSearch,
+          event: eventFilter,
+          department: departmentFilter,
+          sortOrder,
+        });
+        const cardsByDate = res?.cardsByDate || {};
+        setDayCardsCache((prev) => {
+          const next = { ...prev };
+          missing.forEach((d) => {
+            next[`${filterSignature}|${d}`] = Array.isArray(cardsByDate[d]) ? cardsByDate[d] : [];
+          });
+          return next;
+        });
+      } catch (err) {
+        console.error("Error lazy-loading day cards:", err);
         Swal.fire({
           toast: true,
           position: "top-end",
-          icon: "success",
-          title: "Field site attendance records updated",
+          icon: "error",
+          title: err.message || "Failed to load store proof photos",
           showConfirmButton: false,
-          timer: 2000,
-          timerProgressBar: true,
-          iconColor: "#237227",
+          timer: 3000,
+        });
+      } finally {
+        setLoadingDates((prev) => {
+          const next = { ...prev };
+          missing.forEach((d) => {
+            delete next[d];
+          });
+          return next;
         });
       }
-    } catch (err) {
-      console.error("Error fetching field attendance:", err);
-      Swal.fire({
-        toast: true,
-        position: "top-end",
-        icon: "error",
-        title: err.message || "Failed to load field attendance",
-        showConfirmButton: false,
-        timer: 3000,
-      });
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [setLoading]);
+    },
+    [filterSignature, debouncedSearch, eventFilter, departmentFilter, sortOrder]
+  );
 
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [search, eventFilter, departmentFilter, selectedDate, datePreset, sortOrder, viewMode]);
-
-  // Filtered records
-  const filteredRecords = useMemo(() => {
-    const q = search.trim().toLowerCase();
-
-    return records.filter((row) => {
-      const isFaceMethod = String(row.method || "").toLowerCase() === "face";
-      if (!row.photo || isFaceMethod) return false;
-
-      const person = persons.find((p) => String(p.id) === String(row.person_id)) || {};
-      const empName = (row.name || person.name || "").toLowerCase();
-      const empId = String(row.person_id || "").toLowerCase();
-      const dept = (row.department || person.department || "").toLowerCase();
-
-      if (q && !empName.includes(q) && !empId.includes(q) && !dept.includes(q)) {
-        return false;
+  const fetchData = useCallback(
+    async (isManualRefresh = false) => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
       }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const reqId = ++requestSeqRef.current;
 
-      if (eventFilter && row.event !== eventFilter) return false;
-      if (departmentFilter && (row.department || person.department) !== departmentFilter) return false;
-      if (!matchesDateFilter(row.device_time, selectedDate, datePreset)) return false;
-
-      return true;
-    });
-  }, [records, persons, search, eventFilter, departmentFilter, selectedDate, datePreset]);
-
-  const sortedRecords = useMemo(() => {
-    return [...filteredRecords].sort((a, b) => {
-      const timeA = a.device_time ? attendanceTimestamp(a.device_time) : 0;
-      const timeB = b.device_time ? attendanceTimestamp(b.device_time) : 0;
-      return sortOrder === "asc" ? timeA - timeB : timeB - timeA;
-    });
-  }, [filteredRecords, sortOrder]);
-
-  // Group all valid records by shared store proof punch for the Cards View
-  // Rule: If a group punched together, only 1 card will render!
-  const allCardGroups = useMemo(() => {
-    const groups = [];
-
-    for (const row of records) {
-      if (!row.photo) continue;
-      const rowTime = row.device_time ? attendanceTimestamp(row.device_time) : 0;
-
-      // Match punch group by:
-      // 1. Same store photo proof + same event + within 5 minutes
-      // (Do NOT strictly compare point string because micro GPS drift causes slight decimal differences e.g. 8.224548 vs 8.224540)
-      const matched = groups.find((grp) => {
-        if (grp.photo !== row.photo) return false;
-        if (grp.event !== row.event) return false;
-        const grpTime = grp.device_time ? attendanceTimestamp(grp.device_time) : 0;
-        return Math.abs(grpTime - rowTime) <= 300000; // 5 minute window
-      });
-
-      if (matched) {
-        const alreadyHasPerson = matched.members.some(
-          (m) => String(m.person_id) === String(row.person_id)
-        );
-        if (!alreadyHasPerson) {
-          matched.members.push(row);
+      try {
+        if (isManualRefresh) {
+          setRefreshing(true);
+          setDayCardsCache({});
+        } else {
+          setIsPageLoading(true);
         }
-        // If the first record didn't have GPS point, use row's GPS point
-        if (!matched.point && row.point) {
-          matched.point = row.point;
+
+        const commonParams = {
+          page: currentPage,
+          search: debouncedSearch,
+          event: eventFilter,
+          department: departmentFilter,
+          date: selectedDate,
+          datePreset,
+          today: getLocalTodayKey(),
+          sortOrder,
+        };
+
+        if (viewMode === "cards") {
+          const res = await fetchFieldAttendanceDays(
+            { ...commonParams, pageSize: daysPerPage },
+            { signal: controller.signal }
+          );
+          if (reqId !== requestSeqRef.current) return;
+
+          const nextDays = Array.isArray(res?.days) ? res.days : [];
+          const nextTotalDays = Number(res?.totalDays || 0);
+          const nextTotalRecords = Number(res?.totalRecords || 0);
+          const nextTotalPages = Math.max(1, Number(res?.totalPages || Math.ceil(nextTotalDays / daysPerPage) || 1));
+
+          setDaySummaries(nextDays);
+          setTotalItems(nextTotalDays);
+          setTotalRecordCount(nextTotalRecords);
+          setTotalPages(nextTotalPages);
+
+          if (res?.page && Number(res.page) !== currentPage) {
+            setCurrentPage(Number(res.page));
+          } else if (isManualRefresh) {
+            const expandedOnPage = nextDays
+              .map((d) => d.dateKey)
+              .filter((k) => Boolean(expandedDatesRef.current[k]));
+            if (expandedOnPage.length > 0) {
+              loadDayCards(expandedOnPage, { force: true });
+            }
+          }
+        } else {
+          const res = await fetchFieldAttendancePage(
+            { ...commonParams, pageSize: itemsPerPage },
+            { signal: controller.signal }
+          );
+          if (reqId !== requestSeqRef.current) return;
+
+          const nextRows = Array.isArray(res?.data) ? res.data : [];
+          const nextTotal = Number(res?.total || 0);
+          const nextTotalPages = Math.max(1, Number(res?.totalPages || Math.ceil(nextTotal / itemsPerPage) || 1));
+
+          setTableRecords(nextRows);
+          setTotalItems(nextTotal);
+          setTotalRecordCount(nextTotal);
+          setTotalPages(nextTotalPages);
+
+          if (res?.page && Number(res.page) !== currentPage) {
+            setCurrentPage(Number(res.page));
+          }
         }
-        if (!matched.notes && (row.notes || row.remarks)) {
-          matched.notes = row.notes || row.remarks;
-        }
-      } else {
-        groups.push({
-          id: row.id,
-          photo: row.photo,
-          event: row.event,
-          device_time: row.device_time,
-          point: row.point,
-          notes: row.notes || row.remarks || null,
-          method: row.method || "field-site",
-          members: [row],
-        });
-      }
-    }
 
-    return groups;
-  }, [records]);
-
-  // Filter punch cards
-  const filteredCardGroups = useMemo(() => {
-    const q = search.trim().toLowerCase();
-
-    return allCardGroups.filter((card) => {
-      // 1. Search query: checks if ANY member's name, ID, or department matches
-      if (q) {
-        const matchesMember = card.members.some((m) => {
-          const person = persons.find((p) => String(p.id) === String(m.person_id)) || {};
-          const empName = (m.name || person.name || "").toLowerCase();
-          const empId = String(m.person_id || "").toLowerCase();
-          const dept = (m.department || person.department || "").toLowerCase();
-          return empName.includes(q) || empId.includes(q) || dept.includes(q);
-        });
-        if (!matchesMember) return false;
-      }
-
-      // 2. Event filter
-      if (eventFilter && card.event !== eventFilter) return false;
-
-      // 3. Department filter: checks if ANY member belongs to the filtered department
-      if (departmentFilter) {
-        const matchesDept = card.members.some((m) => {
-          const person = persons.find((p) => String(p.id) === String(m.person_id)) || {};
-          return (m.department || person.department) === departmentFilter;
-        });
-        if (!matchesDept) return false;
-      }
-
-      // 4. Date filter (manual date picker or quick date preset)
-      if (!matchesDateFilter(card.device_time, selectedDate, datePreset)) return false;
-
-      return true;
-    });
-  }, [allCardGroups, persons, search, eventFilter, departmentFilter, selectedDate, datePreset]);
-
-  // Sort punch cards
-  const sortedCardGroups = useMemo(() => {
-    return [...filteredCardGroups].sort((a, b) => {
-      const timeA = a.device_time ? attendanceTimestamp(a.device_time) : 0;
-      const timeB = b.device_time ? attendanceTimestamp(b.device_time) : 0;
-      return sortOrder === "asc" ? timeA - timeB : timeB - timeA;
-    });
-  }, [filteredCardGroups, sortOrder]);
-
-  // Group sorted cards into collapsible day sections so only 1 day (~2-4 photos) is open initially
-  const cardsByDate = useMemo(() => {
-    const dayMap = new Map();
-    const order = [];
-
-    sortedCardGroups.forEach((card, globalIndex) => {
-      const dateKey = (card.device_time && attendanceDateKey(card.device_time)) || "unknown";
-      if (!dayMap.has(dateKey)) {
-        const heading = formatDayGroupHeading(dateKey);
-        dayMap.set(dateKey, {
-          dateKey,
-          label: heading.label,
-          badge: heading.badge,
-          monthShort: heading.monthShort,
-          dayNum: heading.dayNum,
-          weekday: heading.weekday,
-          year: heading.year,
-          cards: [],
-          timeInCount: 0,
-          timeOutCount: 0,
-          memberMap: new Map(),
-        });
-        order.push(dateKey);
-      }
-
-      const section = dayMap.get(dateKey);
-      section.cards.push({ card, globalIndex });
-      if (card.event === "time-in") section.timeInCount += 1;
-      else section.timeOutCount += 1;
-
-      for (const m of card.members || []) {
-        const pid = String(m.person_id);
-        if (!section.memberMap.has(pid)) {
-          const p = persons.find((x) => String(x.id) === pid) || {};
-          section.memberMap.set(pid, {
-            id: pid,
-            name: m.name || p.name || `Employee #${pid}`,
-            registration_photo: p.registration_photo || null,
+        if (isManualRefresh) {
+          Swal.fire({
+            toast: true,
+            position: "top-end",
+            icon: "success",
+            title: "Field site attendance records updated",
+            showConfirmButton: false,
+            timer: 2000,
+            timerProgressBar: true,
+            iconColor: "#237227",
           });
         }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (reqId !== requestSeqRef.current) return;
+        console.error("Error fetching field attendance:", err);
+        Swal.fire({
+          toast: true,
+          position: "top-end",
+          icon: "error",
+          title: err.message || "Failed to load field attendance",
+          showConfirmButton: false,
+          timer: 3000,
+        });
+      } finally {
+        if (reqId === requestSeqRef.current) {
+          setIsPageLoading(false);
+          setRefreshing(false);
+          if (!hasLoadedOnceRef.current) {
+            hasLoadedOnceRef.current = true;
+            setLoadingRef.current(false);
+          }
+        }
       }
-    });
+    },
+    [
+      currentPage,
+      debouncedSearch,
+      eventFilter,
+      departmentFilter,
+      selectedDate,
+      datePreset,
+      sortOrder,
+      viewMode,
+      daysPerPage,
+      itemsPerPage,
+      loadDayCards,
+    ]
+  );
 
-    return order.map((key) => {
-      const s = dayMap.get(key);
+  useEffect(() => {
+    fetchData(false);
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
+  }, [fetchData]);
+
+  // Enrich current page's lightweight day summaries with formatted headings, member avatars, and any lazily loaded cards
+  const paginatedDaySections = useMemo(() => {
+    return daySummaries.map((d) => {
+      const heading = formatDayGroupHeading(d.dateKey);
+      const uniqueMembers = (d.uniqueMembers || []).map((m) => {
+        const p = personsById.get(String(m.id)) || {};
+        return {
+          id: String(m.id),
+          name: m.name || p.name || `Employee #${m.id}`,
+          registration_photo: p.registration_photo || null,
+        };
+      });
+      const cacheKey = `${filterSignature}|${d.dateKey}`;
+      const loadedCards = dayCardsCache[cacheKey] || null;
       return {
-        dateKey: s.dateKey,
-        label: s.label,
-        badge: s.badge,
-        monthShort: s.monthShort,
-        dayNum: s.dayNum,
-        weekday: s.weekday,
-        year: s.year,
-        cards: s.cards,
-        timeInCount: s.timeInCount,
-        timeOutCount: s.timeOutCount,
-        uniqueMembers: Array.from(s.memberMap.values()),
+        dateKey: d.dateKey,
+        label: heading.label,
+        badge: heading.badge,
+        monthShort: heading.monthShort,
+        dayNum: heading.dayNum,
+        weekday: heading.weekday,
+        year: heading.year,
+        cardCount: Number(d.cardCount || 0),
+        recordCount: Number(d.recordCount || 0),
+        timeInCount: Number(d.timeInCount || 0),
+        timeOutCount: Number(d.timeOutCount || 0),
+        uniqueMembers,
+        loadedCards,
+        isLoadingCards: Boolean(loadingDates[d.dateKey]),
       };
     });
-  }, [sortedCardGroups, persons]);
+  }, [daySummaries, personsById, filterSignature, dayCardsCache, loadingDates]);
 
-  // Pagination (Cards view paginates day sections; Table view paginates individual rows)
   const pageSize = viewMode === "cards" ? daysPerPage : itemsPerPage;
-  const totalItems = viewMode === "cards" ? cardsByDate.length : sortedRecords.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   const startIndex = (currentPage - 1) * pageSize;
-
-  const paginatedDaySections = useMemo(() => {
-    return cardsByDate.slice(startIndex, startIndex + daysPerPage);
-  }, [cardsByDate, startIndex, daysPerPage]);
-
-  const currentRecords = useMemo(() => {
-    return sortedRecords.slice(startIndex, startIndex + itemsPerPage);
-  }, [sortedRecords, startIndex, itemsPerPage]);
+  const currentRecords = tableRecords;
 
   const pageDateKeysSignature = useMemo(
     () => paginatedDaySections.map((g) => g.dateKey).join("|"),
@@ -1403,13 +1411,17 @@ export default function FieldAttendanceTable() {
       next[key] = false;
     });
     setExpandedDates(next);
-  }, [pageDateKeysSignature]);
+  }, [pageDateKeysSignature, filterSignature]);
 
   const toggleDateSection = (dateKey) => {
+    const willExpand = !expandedDates[dateKey];
     setExpandedDates((prev) => ({
       ...prev,
-      [dateKey]: !prev[dateKey],
+      [dateKey]: willExpand,
     }));
+    if (willExpand) {
+      loadDayCards([dateKey]);
+    }
   };
 
   const allDatesExpanded =
@@ -1419,63 +1431,92 @@ export default function FieldAttendanceTable() {
   const handleToggleAllDates = () => {
     const nextValue = !allDatesExpanded;
     const next = {};
-    paginatedDaySections.forEach((g) => {
-      next[g.dateKey] = nextValue;
+    const keys = paginatedDaySections.map((g) => g.dateKey);
+    keys.forEach((k) => {
+      next[k] = nextValue;
     });
     setExpandedDates(next);
+    if (nextValue) {
+      loadDayCards(keys);
+    }
   };
 
-  // Export to Excel
-  const handleExportExcel = () => {
-    if (!sortedRecords.length) {
-      Swal.fire({
-        icon: "info",
-        title: "No Data",
-        text: "There are no captured store image records to export.",
+  // Export to Excel (fetches all matching records on-demand without Base64 photos)
+  const handleExportExcel = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const res = await fetchFieldAttendanceExport({
+        search: debouncedSearch,
+        event: eventFilter,
+        department: departmentFilter,
+        date: selectedDate,
+        datePreset,
+        today: getLocalTodayKey(),
+        sortOrder,
       });
-      return;
-    }
-
-    const exportRows = sortedRecords.map((row) => {
-      const person = persons.find((p) => String(p.id) === String(row.person_id)) || {};
-      let lat = "";
-      let lng = "";
-      if (row.point && row.point.includes(",")) {
-        const parts = row.point.split(",").map((s) => s.trim());
-        lat = parts[0] || "";
-        lng = parts[1] || "";
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      if (!rows.length) {
+        Swal.fire({
+          icon: "info",
+          title: "No Data",
+          text: "There are no captured store image records to export.",
+        });
+        return;
       }
 
-      const cachedLocation =
-        geocodeCache.get(String(row.point || "").trim()) || "Field Site";
+      const exportRows = rows.map((row) => {
+        const person = personsById.get(String(row.person_id)) || {};
+        let lat = "";
+        let lng = "";
+        if (row.point && row.point.includes(",")) {
+          const parts = row.point.split(",").map((s) => s.trim());
+          lat = parts[0] || "";
+          lng = parts[1] || "";
+        }
 
-      return {
-        "Person ID": row.person_id || "N/A",
-        "Employee Name": row.name || person.name || "N/A",
-        "Department": row.department || person.department || "N/A",
-        "Event": (row.event || "").toUpperCase(),
-        "Date & Time": row.device_time
-          ? formatAttendanceDateTime(row.device_time)
-          : "N/A",
-        "Site Location Name": cachedLocation,
-        "Latitude": lat || "N/A",
-        "Longitude": lng || "N/A",
-        "GPS Coordinates": row.point || "No GPS Data",
-        "Google Maps Link": row.point
-          ? `https://www.google.com/maps?q=${encodeURIComponent(row.point)}`
-          : "N/A",
-        "Method": row.method || "field-site",
-        "Status": row.status || "N/A",
-        "Store Image Proof": row.photo ? "Captured" : "None",
-        "Store Note / Description": row.notes || "None",
-      };
-    });
+        const cachedLocEntry = geocodeCache.get(String(row.point || "").trim());
+        const cachedLocation =
+          typeof cachedLocEntry === "string"
+            ? cachedLocEntry
+            : cachedLocEntry?.shortName || "Field Site";
 
-    const worksheet = XLSX.utils.json_to_sheet(exportRows);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Field Site Records");
-    const dateStr = new Date().toISOString().slice(0, 10);
-    XLSX.writeFile(workbook, `field_site_records_${dateStr}.xlsx`);
+        return {
+          "Person ID": row.person_id || "N/A",
+          "Employee Name": row.name || person.name || "N/A",
+          "Department": row.department || person.department || "N/A",
+          "Event": (row.event || "").toUpperCase(),
+          "Date & Time": row.device_time
+            ? formatAttendanceDateTime(row.device_time)
+            : "N/A",
+          "Site Location Name": cachedLocation,
+          "Latitude": lat || "N/A",
+          "Longitude": lng || "N/A",
+          "GPS Coordinates": row.point || "No GPS Data",
+          "Google Maps Link": row.point
+            ? `https://www.google.com/maps?q=${encodeURIComponent(row.point)}`
+            : "N/A",
+          "Method": row.method || "field-site",
+          "Status": row.status || "N/A",
+          "Store Image Proof": row.has_photo || row.photo ? "Captured" : "None",
+          "Store Note / Description": row.notes || "None",
+        };
+      });
+
+      const worksheet = XLSX.utils.json_to_sheet(exportRows);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, "Field Site Records");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      XLSX.writeFile(workbook, `field_site_records_${dateStr}.xlsx`);
+    } catch (err) {
+      Swal.fire({
+        icon: "error",
+        title: "Export Failed",
+        text: err.message || "Could not export field site records.",
+      });
+    } finally {
+      setExporting(false);
+    }
   };
 
   const openPhotoModal = (
@@ -1531,12 +1572,31 @@ export default function FieldAttendanceTable() {
       throw error;
     }
 
-    // Update local records state so cards and tables instantly reflect the rotated image
-    setRecords((prev) =>
-      prev.map((r) =>
-        targetIds.includes(r.id) ? { ...r, photo: newPhotoDataUrl } : r
-      )
+    const idSet = new Set(targetIds.map(String));
+
+    // Update Table view records if loaded
+    setTableRecords((prev) =>
+      prev.map((r) => (idSet.has(String(r.id)) ? { ...r, photo: newPhotoDataUrl } : r))
     );
+
+    // Update lazily cached Cards view entries so cards immediately reflect the rotated image
+    setDayCardsCache((prev) => {
+      const next = {};
+      for (const [key, cards] of Object.entries(prev)) {
+        next[key] = (cards || []).map((card) => {
+          const membersMatch = (card.members || []).some((m) => idSet.has(String(m.id)));
+          if (!idSet.has(String(card.id)) && !membersMatch) return card;
+          return {
+            ...card,
+            photo: newPhotoDataUrl,
+            members: (card.members || []).map((m) =>
+              idSet.has(String(m.id)) ? { ...m, photo: newPhotoDataUrl } : m
+            ),
+          };
+        });
+      }
+      return next;
+    });
 
     // Update photoModal state
     setPhotoModal((prev) => ({
@@ -1587,17 +1647,39 @@ export default function FieldAttendanceTable() {
             .update({ notes: nextNotes })
             .eq("id", row.id);
           if (error) throw error;
-          updatedMap.set(row.id, nextNotes);
+          updatedMap.set(String(row.id), nextNotes);
         })
       );
 
-      setRecords((prev) =>
-        prev.map((r) => (updatedMap.has(r.id) ? { ...r, notes: updatedMap.get(r.id) } : r))
+      setTableRecords((prev) =>
+        prev.map((r) =>
+          updatedMap.has(String(r.id)) ? { ...r, notes: updatedMap.get(String(r.id)) } : r
+        )
       );
+
+      setDayCardsCache((prev) => {
+        const next = {};
+        for (const [key, cards] of Object.entries(prev)) {
+          next[key] = (cards || []).map((card) => {
+            const cardUpdatedNote = updatedMap.get(String(card.id));
+            const nextMembers = (card.members || []).map((m) =>
+              updatedMap.has(String(m.id))
+                ? { ...m, notes: updatedMap.get(String(m.id)) }
+                : m
+            );
+            return {
+              ...card,
+              notes: cardUpdatedNote !== undefined ? cardUpdatedNote : card.notes,
+              members: nextMembers,
+            };
+          });
+        }
+        return next;
+      });
 
       setPhotoModal((prev) => {
         if (!prev.record) return prev;
-        const nextModalNotes = updatedMap.get(prev.record.id);
+        const nextModalNotes = updatedMap.get(String(prev.record.id));
         return nextModalNotes !== undefined
           ? { ...prev, record: { ...prev.record, notes: nextModalNotes } }
           : prev;
@@ -1628,11 +1710,11 @@ export default function FieldAttendanceTable() {
       new Set(
         [
           ...persons.map((p) => p.department),
-          ...records.map((r) => r.department),
+          ...tableRecords.map((r) => r.department),
         ].filter(Boolean)
       )
     ).sort();
-  }, [persons, records]);
+  }, [persons, tableRecords]);
 
   return (
     <div className="w-full font-sans">
@@ -1753,23 +1835,18 @@ export default function FieldAttendanceTable() {
           {/* Counter Badge */}
           <div className="inline-flex items-center py-[6px] px-3 rounded-md bg-[#f4f8f4] border border-[#237227]/30 text-[#237227] text-[0.85rem] font-bold whitespace-nowrap">
             {viewMode === "cards"
-              ? `${sortedCardGroups.length} ${
-                  sortedCardGroups.length === 1 ? "card" : "cards"
-                }${
-                  sortedRecords.length > sortedCardGroups.length
-                    ? ` (${sortedRecords.length} records)`
-                    : ""
+              ? `${totalItems} ${totalItems === 1 ? "day" : "days"}${
+                  totalRecordCount > 0 ? ` (${totalRecordCount} records)` : ""
                 }`
-              : `${sortedRecords.length} ${
-                  sortedRecords.length === 1 ? "record" : "records"
-                }`}
+              : `${totalRecordCount} ${totalRecordCount === 1 ? "record" : "records"}`}
           </div>
 
           <button
             onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 py-2 px-3.5 rounded-md text-[0.85rem] font-semibold cursor-pointer whitespace-nowrap bg-[#237227] text-white shadow-sm hover:bg-[#1a5a1d] transition-colors border-none"
+            disabled={exporting}
+            className="inline-flex items-center gap-1.5 py-2 px-3.5 rounded-md text-[0.85rem] font-semibold cursor-pointer whitespace-nowrap bg-[#237227] text-white shadow-sm hover:bg-[#1a5a1d] transition-colors border-none disabled:opacity-70 disabled:cursor-not-allowed"
           >
-            <FiDownload /> Export Excel
+            <FiDownload /> {exporting ? "Exporting..." : "Export Excel"}
           </button>
 
           <button
@@ -1818,10 +1895,10 @@ export default function FieldAttendanceTable() {
           )}
         </div>
 
-        {viewMode === "cards" && cardsByDate.length > 1 && (
+        {viewMode === "cards" && paginatedDaySections.length > 0 && (
           <div className="flex items-center gap-2">
             <span className="text-xs text-gray-500 font-medium">
-              {cardsByDate.length} {cardsByDate.length === 1 ? "day" : "days"}
+              {totalItems} {totalItems === 1 ? "day" : "days"}
             </span>
             <button
               type="button"
@@ -1846,8 +1923,19 @@ export default function FieldAttendanceTable() {
 
       {/* Main Content Area: Cards View (Collapsible Day Sections) or Table View */}
       {viewMode === "cards" ? (
-        <div>
-          {cardsByDate.length === 0 ? (
+        <div className="relative">
+          {isPageLoading && paginatedDaySections.length > 0 && (
+            <div className="mb-3 rounded-lg py-2 px-4 bg-[#f0f7f0] border border-[#c3e3c3] text-[#237227] text-xs font-semibold text-center">
+              Loading page {currentPage}...
+            </div>
+          )}
+          {isPageLoading && paginatedDaySections.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-gray-200/90 p-16 text-center text-gray-500 shadow-sm">
+              <p className="font-semibold text-sm text-gray-600 m-0">
+                Loading field site attendance days...
+              </p>
+            </div>
+          ) : paginatedDaySections.length === 0 ? (
             <div className="bg-white rounded-2xl border border-gray-200/90 p-16 text-center text-gray-500 shadow-sm">
               <FiCamera className="mx-auto text-4xl text-gray-300 mb-3" />
               <p className="font-bold text-base mb-1 text-gray-800">
@@ -1960,27 +2048,37 @@ export default function FieldAttendanceTable() {
                           </span>
                         )}
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-gray-100 text-gray-700 border border-gray-200">
-                          {section.cards.length}{" "}
-                          {section.cards.length === 1 ? "card" : "cards"}
+                          {section.cardCount}{" "}
+                          {section.cardCount === 1 ? "card" : "cards"}
                         </span>
                       </div>
                     </button>
 
-                    {/* Expanded Unchanged FieldAttendanceCard Grid (2 cards per row + vertical scroll bar) */}
+                    {/* Expanded FieldAttendanceCard Grid (store photos lazily loaded on expand) */}
                     {isExpanded && (
                       <div className="p-4 border-t border-[#edf2ee] bg-[#fafcfa] max-h-[560px] overflow-y-auto">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                          {section.cards.map(({ card, globalIndex }, idx) => (
-                            <FieldAttendanceCard
-                              key={card.id || `${section.dateKey}-${idx}`}
-                              card={card}
-                              index={globalIndex}
-                              openPhotoModal={openPhotoModal}
-                              persons={persons}
-                              onMarkReviewed={handleMarkReviewed}
-                            />
-                          ))}
-                        </div>
+                        {section.isLoadingCards || section.loadedCards === null ? (
+                          <div className="py-10 text-center text-sm text-[#677368] font-medium">
+                            Loading store proof photos...
+                          </div>
+                        ) : section.loadedCards.length === 0 ? (
+                          <div className="py-8 text-center text-sm text-gray-400">
+                            No store proof cards found for this date.
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            {section.loadedCards.map((card, idx) => (
+                              <FieldAttendanceCard
+                                key={card.id || `${section.dateKey}-${idx}`}
+                                card={card}
+                                index={idx}
+                                openPhotoModal={openPhotoModal}
+                                persons={persons}
+                                onMarkReviewed={handleMarkReviewed}
+                              />
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1991,7 +2089,12 @@ export default function FieldAttendanceTable() {
         </div>
       ) : (
         /* Alternative Table View */
-        <div className="rounded-2xl overflow-hidden shadow-[0_2px_14px_rgba(44,56,45,0.06)] bg-white border border-[#edf2ee] min-h-[520px] flex flex-col justify-between">
+        <div className="relative rounded-2xl overflow-hidden shadow-[0_2px_14px_rgba(44,56,45,0.06)] bg-white border border-[#edf2ee] min-h-[520px] flex flex-col justify-between">
+          {isPageLoading && currentRecords.length > 0 && (
+            <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-center py-2 bg-[#f0f7f0]/95 border-b border-[#c3e3c3] text-[#237227] text-xs font-semibold">
+              Loading page {currentPage}...
+            </div>
+          )}
           <div className="overflow-x-auto flex-1">
             <table className="w-full border-collapse text-[0.875rem] min-w-[1100px]">
               <thead>
@@ -2023,7 +2126,13 @@ export default function FieldAttendanceTable() {
                 </tr>
               </thead>
               <tbody>
-                {currentRecords.length === 0 ? (
+                {isPageLoading && currentRecords.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="text-center py-20 text-gray-500">
+                      Loading field site records...
+                    </td>
+                  </tr>
+                ) : currentRecords.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="text-center py-20 text-gray-500">
                       <FiCamera className="mx-auto text-4xl text-gray-300 mb-3" />
@@ -2037,7 +2146,7 @@ export default function FieldAttendanceTable() {
                   </tr>
                 ) : (
                   currentRecords.map((row) => {
-                    const person = persons.find((p) => String(p.id) === String(row.person_id)) || {};
+                    const person = personsById.get(String(row.person_id)) || {};
                     const empName = row.name || person.name || "Unknown";
                     const dept = row.department || person.department || "General";
                     const photoSrc = row.photo;
@@ -2214,8 +2323,8 @@ export default function FieldAttendanceTable() {
               <strong>{Math.min(startIndex + pageSize, totalItems)}</strong> of{" "}
               <strong>{totalItems}</strong> {totalItems === 1 ? "day" : "days"}{" "}
               <span className="text-gray-400">
-                ({sortedCardGroups.length}{" "}
-                {sortedCardGroups.length === 1 ? "card" : "cards"})
+                ({totalRecordCount}{" "}
+                {totalRecordCount === 1 ? "record" : "records"})
               </span>
             </>
           ) : (

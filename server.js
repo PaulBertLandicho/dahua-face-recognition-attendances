@@ -342,6 +342,10 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
     if (!colNames.includes("notes")) {
       await pool.query("ALTER TABLE attendance ADD COLUMN notes TEXT NULL AFTER photo");
     }
+    const [idxRows] = await pool.query("SHOW INDEX FROM attendance WHERE Key_name = 'idx_attendance_photo_prefix'");
+    if (!idxRows || idxRows.length === 0) {
+      await pool.query("CREATE INDEX idx_attendance_photo_prefix ON attendance (photo(1), archived, device_time)");
+    }
   } catch (e) {
     console.warn("Attendance columns check warning:", e.message);
   }
@@ -354,6 +358,22 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
     if (!pColNames.includes("waive_overtime")) {
       await pool.query("ALTER TABLE payroll_periods ADD COLUMN waive_overtime TINYINT(1) NOT NULL DEFAULT 0 AFTER waive_early_in");
     }
+    const [ppIdxRows] = await pool.query("SHOW INDEX FROM payroll_periods WHERE Key_name = 'idx_payroll_periods_period'");
+    if (!ppIdxRows || ppIdxRows.length === 0) {
+      await pool.query("CREATE INDEX idx_payroll_periods_period ON payroll_periods (period)");
+    }
+    try {
+      const [rhIdx] = await pool.query("SHOW INDEX FROM payroll_released_history WHERE Key_name = 'idx_payroll_released_history_released_at'");
+      if (!rhIdx || rhIdx.length === 0) {
+        await pool.query("CREATE INDEX idx_payroll_released_history_released_at ON payroll_released_history (released_at)");
+      }
+    } catch (_) {}
+    try {
+      const [alIdx] = await pool.query("SHOW INDEX FROM payroll_activity_logs WHERE Key_name = 'idx_payroll_activity_logs_timestamp'");
+      if (!alIdx || alIdx.length === 0) {
+        await pool.query("CREATE INDEX idx_payroll_activity_logs_timestamp ON payroll_activity_logs (timestamp)");
+      }
+    } catch (_) {}
   } catch (e) {
     console.warn("payroll_periods waive columns check warning:", e.message);
   }
@@ -4922,6 +4942,1472 @@ app.post("/api/maintenance/optimize-tables", requireAdmin, async (req, res) => {
   }
 });
 
+// ==========================================
+// PAGINATED ATTENDANCE & FIELD ATTENDANCE API (Lazy Loading)
+// ==========================================
+const ATTENDANCE_EXPORT_MAX_ROWS = 50000;
+const FIELD_DAY_CARDS_MAX_DATES = 10;
+
+function parseClockMinutesServer(hhmm) {
+  if (!hhmm || typeof hhmm !== "string") return 0;
+  const parts = hhmm.split(":").map(Number);
+  return ((parts[0] || 0) * 60) + (parts[1] || 0);
+}
+
+function extractWallClockHHMMServer(deviceTime) {
+  if (!deviceTime) return null;
+  const str = String(deviceTime).trim();
+  const match = str.match(/^\d{4}-\d{2}-\d{2}[ T](\d{2}):(\d{2})/);
+  if (match) {
+    return `${match[1]}:${match[2]}`;
+  }
+  const dt = new Date(deviceTime);
+  if (Number.isNaN(dt.getTime())) return null;
+  return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+}
+
+function extractDateKeyServer(deviceTime) {
+  if (!deviceTime) return "unknown";
+  const str = String(deviceTime).trim();
+  const match = str.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  const dt = new Date(deviceTime);
+  if (Number.isNaN(dt.getTime())) return "unknown";
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+function shiftDateKeyServer(dateKey, deltaDays) {
+  const parts = String(dateKey || "").split("-").map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return "";
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getServerTodayKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function computeAttendanceStatusServer(record, settings = {}, departmentRates = []) {
+  const hhmm = extractWallClockHHMMServer(record?.device_time);
+  if (!hhmm) return record?.status || "present";
+
+  const deptNorm = String(record?.department || "").trim().toLowerCase();
+  const deptRate = Array.isArray(departmentRates)
+    ? departmentRates.find((d) => String(d.department || "").trim().toLowerCase() === deptNorm)
+    : null;
+  const isUtility = deptNorm === "utility";
+
+  const effectiveMorningStart = deptRate?.has_custom_workhours && deptRate.morning_start
+    ? String(deptRate.morning_start).slice(0, 5)
+    : (isUtility ? "07:00" : String(settings?.morning_start || "08:00").slice(0, 5));
+
+  const effectiveOnTimeUntil = deptRate?.has_custom_workhours && deptRate.on_time_until
+    ? String(deptRate.on_time_until).slice(0, 5)
+    : (isUtility ? "08:00" : (settings?.on_time_until ? String(settings.on_time_until).slice(0, 5) : null));
+
+  const effectiveAfternoonEnd = deptRate?.has_custom_workhours && deptRate.afternoon_end
+    ? String(deptRate.afternoon_end).slice(0, 5)
+    : (isUtility ? "17:00" : String(settings?.afternoon_end || "17:00").slice(0, 5));
+
+  if (!settings || Object.keys(settings).length === 0) {
+    if (record?.status && record.status !== "on-time" && record.status !== "present") {
+      return record.status;
+    }
+    return record?.status || "present";
+  }
+
+  const nowMinutes = parseClockMinutesServer(hhmm);
+  const morningStart = parseClockMinutesServer(effectiveMorningStart);
+  const morningEnd = parseClockMinutesServer(String(settings.morning_end || "11:59").slice(0, 5));
+  const afternoonEnd = parseClockMinutesServer(effectiveAfternoonEnd);
+  const morningGrace = Number.isFinite(Number(settings.morning_grace_minutes))
+    ? Number(settings.morning_grace_minutes)
+    : 0;
+  const afternoonGrace = Number.isFinite(Number(settings.afternoon_grace_minutes))
+    ? Number(settings.afternoon_grace_minutes)
+    : 0;
+  const onTimeUntil = effectiveOnTimeUntil ? parseClockMinutesServer(effectiveOnTimeUntil) : null;
+
+  if (nowMinutes < 3 * 60) {
+    return "overtime";
+  }
+
+  if (nowMinutes > morningEnd || String(record?.event || "").toLowerCase() === "time-out") {
+    if (nowMinutes < afternoonEnd) return "early-out";
+    if (nowMinutes > afternoonEnd + afternoonGrace) return "overtime";
+    return "on-time";
+  }
+
+  if (onTimeUntil !== null) {
+    if (nowMinutes < morningStart) return "early-in";
+    if (nowMinutes <= onTimeUntil + morningGrace) return "on-time";
+    return "late";
+  }
+
+  if (nowMinutes >= 3 * 60 && nowMinutes <= 7 * 60 && nowMinutes < morningStart) {
+    return "early-in";
+  }
+  if (nowMinutes <= morningStart + morningGrace) {
+    return "on-time";
+  }
+  return "late";
+}
+
+function buildAttendanceOrderSql(sortOrder) {
+  const dir = String(sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+  return `ORDER BY CASE LOWER(REPLACE(TRIM(COALESCE(a.method, '')), ' ', '-')) WHEN 'face' THEN 1 WHEN 'field-site' THEN 2 WHEN 'admin-entry' THEN 3 ELSE 4 END ASC, a.device_time ${dir}, a.id ${dir}`;
+}
+
+function groupFieldAttendanceCards(rows, { usePhotoHash = false } = {}) {
+  const groups = [];
+  for (const row of rows || []) {
+    const keyVal = usePhotoHash ? row.photo_hash : row.photo;
+    if (!keyVal) continue;
+    const rowTime = row.device_time ? parseAttendanceTimestampMs(row.device_time) : 0;
+
+    const matched = groups.find((grp) => {
+      const grpKeyVal = usePhotoHash ? grp.photo_hash : grp.photo;
+      if (grpKeyVal !== keyVal) return false;
+      if (grp.event !== row.event) return false;
+      const grpTime = grp.device_time ? parseAttendanceTimestampMs(grp.device_time) : 0;
+      return Math.abs(grpTime - rowTime) <= 300000;
+    });
+
+    if (matched) {
+      const alreadyHasPerson = matched.members.some(
+        (m) => String(m.person_id) === String(row.person_id)
+      );
+      if (!alreadyHasPerson) {
+        matched.members.push(row);
+      }
+      if (!matched.point && row.point) {
+        matched.point = row.point;
+      }
+      if (!matched.notes && (row.notes || row.remarks)) {
+        matched.notes = row.notes || row.remarks;
+      }
+    } else {
+      groups.push({
+        id: row.id,
+        photo: usePhotoHash ? undefined : row.photo,
+        photo_hash: usePhotoHash ? row.photo_hash : undefined,
+        event: row.event,
+        device_time: row.device_time,
+        point: row.point,
+        notes: row.notes || row.remarks || null,
+        method: row.method || "field-site",
+        members: [row],
+      });
+    }
+  }
+  return groups;
+}
+
+function filterFieldAttendanceCardGroups(groups, { search = "", event = "", department = "" } = {}) {
+  const q = String(search || "").trim().toLowerCase();
+  const ev = String(event || "").trim();
+  const dept = String(department || "").trim();
+
+  return (groups || []).filter((card) => {
+    if (q) {
+      const matchesMember = (card.members || []).some((m) => {
+        const empName = String(m.name || m.person_name || "").toLowerCase();
+        const empId = String(m.person_id || "").toLowerCase();
+        const empDept = String(m.department || m.person_department || "").toLowerCase();
+        return empName.includes(q) || empId.includes(q) || empDept.includes(q);
+      });
+      if (!matchesMember) return false;
+    }
+    if (ev && card.event !== ev) return false;
+    if (dept) {
+      const matchesDept = (card.members || []).some(
+        (m) => String(m.department || m.person_department || "") === dept
+      );
+      if (!matchesDept) return false;
+    }
+    return true;
+  });
+}
+
+function buildFieldAttendanceWhereClauses({ search = "", event = "", department = "", date = "", datePreset = "all", today = "" }, params) {
+  const clauses = [
+    "a.person_id IS NOT NULL",
+    "a.person_id != ''",
+    "(a.archived IS NULL OR a.archived = 0)",
+    "a.method != 'face'",
+    "a.photo > ''",
+  ];
+
+  const q = String(search || "").trim();
+  if (q) {
+    const likeVal = `%${q}%`;
+    clauses.push("(LOWER(COALESCE(a.name, '')) LIKE LOWER(?) OR LOWER(COALESCE(p.name, '')) LIKE LOWER(?) OR LOWER(CAST(a.person_id AS CHAR)) LIKE LOWER(?) OR LOWER(COALESCE(a.department, '')) LIKE LOWER(?) OR LOWER(COALESCE(p.department, '')) LIKE LOWER(?))");
+    params.push(likeVal, likeVal, likeVal, likeVal, likeVal);
+  }
+
+  const ev = String(event || "").trim();
+  if (ev) {
+    clauses.push("a.event = ?");
+    params.push(ev);
+  }
+
+  const dept = String(department || "").trim();
+  if (dept) {
+    clauses.push("COALESCE(NULLIF(a.department, ''), p.department) = ?");
+    params.push(dept);
+  }
+
+  const dateStr = String(date || "").trim();
+  const presetStr = String(datePreset || "all").trim().toLowerCase();
+  const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(today || "").trim())
+    ? String(today).trim()
+    : getServerTodayKey();
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    clauses.push("a.device_time >= ? AND a.device_time <= ?");
+    params.push(`${dateStr} 00:00:00`, `${dateStr} 23:59:59`);
+  } else if (presetStr === "today") {
+    clauses.push("a.device_time >= ? AND a.device_time <= ?");
+    params.push(`${todayKey} 00:00:00`, `${todayKey} 23:59:59`);
+  } else if (presetStr === "3d") {
+    clauses.push("a.device_time >= ?");
+    params.push(`${shiftDateKeyServer(todayKey, -2)} 00:00:00`);
+  } else if (presetStr === "7d") {
+    clauses.push("a.device_time >= ?");
+    params.push(`${shiftDateKeyServer(todayKey, -6)} 00:00:00`);
+  }
+
+  return clauses;
+}
+
+// GET /api/attendance/records — Server-side paginated Attendance Records (lazy loading)
+app.get("/api/attendance/records", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 10));
+    const search = String(req.query.search || "").trim();
+    const statusFilter = String(req.query.status || "").trim();
+    const departmentFilter = String(req.query.department || "").trim();
+    const methodFilter = String(req.query.method || "").trim().toLowerCase().replace(/\s+/g, "-");
+    const dateFilter = String(req.query.date || "").trim();
+    const archivedFlag = String(req.query.archived || "0").toLowerCase();
+    const showArchived = archivedFlag === "1" || archivedFlag === "true";
+    const sortOrder = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "asc" : "desc";
+    const isExport = String(req.query.export || "0").toLowerCase() === "1" || String(req.query.export || "").toLowerCase() === "true";
+
+    const clauses = [
+      "a.person_id IS NOT NULL",
+      "a.person_id != ''",
+      showArchived ? "a.archived = 1" : "(a.archived IS NULL OR a.archived = 0)",
+    ];
+    const params = [];
+
+    if (!showArchived && search) {
+      const likeVal = `%${search}%`;
+      clauses.push("(LOWER(COALESCE(p.name, a.name, '')) LIKE LOWER(?) OR LOWER(CAST(a.person_id AS CHAR)) LIKE LOWER(?))");
+      params.push(likeVal, likeVal);
+    }
+
+    if (!showArchived && departmentFilter) {
+      clauses.push("COALESCE(NULLIF(p.department, ''), a.department) = ?");
+      params.push(departmentFilter);
+    }
+
+    if (methodFilter) {
+      clauses.push("LOWER(REPLACE(TRIM(COALESCE(a.method, '')), ' ', '-')) = ?");
+      params.push(methodFilter);
+    }
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+      clauses.push("a.device_time >= ? AND a.device_time <= ?");
+      params.push(`${dateFilter} 00:00:00`, `${dateFilter} 23:59:59`);
+    }
+
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+    const orderSql = buildAttendanceOrderSql(sortOrder);
+    const baseSelectCols = `a.id, a.person_id, COALESCE(NULLIF(p.name, ''), a.name) AS name, COALESCE(NULLIF(p.department, ''), a.department) AS department, a.event, a.method, a.point, a.device_time, a.status, a.archived`;
+    const fullSelectCols = isExport ? baseSelectCols : `${baseSelectCols}, a.photo`;
+
+    // When filtering by dynamically computed status (on active view), evaluate status on lightweight scalar rows first
+    if (!showArchived && statusFilter) {
+      const [[settingsRows], [deptRateRows], [candidateRows]] = await Promise.all([
+        pool.query("SELECT * FROM settings WHERE id = 1 LIMIT 1"),
+        pool.query("SELECT department, has_custom_workhours, morning_start, morning_end, afternoon_start, afternoon_end, on_time_until FROM department_rates"),
+        pool.query(
+          `SELECT ${baseSelectCols} FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql} ${orderSql}`,
+          params
+        ),
+      ]);
+
+      const activeSettings = settingsRows?.[0] || {};
+      const matchedCandidates = (candidateRows || []).filter(
+        (row) => computeAttendanceStatusServer(row, activeSettings, deptRateRows || []) === statusFilter
+      );
+
+      const total = matchedCandidates.length;
+      if (isExport) {
+        return res.json({
+          data: matchedCandidates.slice(0, ATTENDANCE_EXPORT_MAX_ROWS),
+          total,
+          page: 1,
+          pageSize: matchedCandidates.length,
+          totalPages: 1,
+        });
+      }
+
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const startIndex = (safePage - 1) * pageSize;
+      const pageSlice = matchedCandidates.slice(startIndex, startIndex + pageSize);
+
+      if (pageSlice.length === 0) {
+        return res.json({ data: [], total, page: safePage, pageSize, totalPages });
+      }
+
+      const ids = pageSlice.map((r) => r.id);
+      const placeholders = ids.map(() => "?").join(", ");
+      const [photoRows] = await pool.query(
+        `SELECT id, photo FROM attendance WHERE id IN (${placeholders})`,
+        ids
+      );
+      const photoById = new Map((photoRows || []).map((r) => [String(r.id), r.photo]));
+      const pageData = pageSlice.map((r) => ({
+        ...r,
+        photo: photoById.get(String(r.id)) ?? null,
+      }));
+
+      return res.json({
+        data: pageData,
+        total,
+        page: safePage,
+        pageSize,
+        totalPages,
+      });
+    }
+
+    if (isExport) {
+      const [rows] = await pool.query(
+        `SELECT ${baseSelectCols} FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql} ${orderSql} LIMIT ?`,
+        [...params, ATTENDANCE_EXPORT_MAX_ROWS]
+      );
+      return res.json({
+        data: rows || [],
+        total: (rows || []).length,
+        page: 1,
+        pageSize: (rows || []).length,
+        totalPages: 1,
+      });
+    }
+
+    const [countRows] = await pool.query(
+      `SELECT COUNT(*) AS total FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql}`,
+      params
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const [rows] = await pool.query(
+      `SELECT ${fullSelectCols} FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
+      [...params, pageSize, offset]
+    );
+
+    return res.json({
+      data: rows || [],
+      total,
+      page: safePage,
+      pageSize,
+      totalPages,
+    });
+  } catch (err) {
+    console.error("[GET /api/attendance/records] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load attendance records." } });
+  }
+});
+
+// GET /api/field-attendance/records — Paginated Field Site Records (Table View + Export)
+app.get("/api/field-attendance/records", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 10));
+    const sortDir = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+    const isExport = String(req.query.export || "0").toLowerCase() === "1" || String(req.query.export || "").toLowerCase() === "true";
+
+    const params = [];
+    const clauses = buildFieldAttendanceWhereClauses(
+      {
+        search: req.query.search,
+        event: req.query.event,
+        department: req.query.department,
+        date: req.query.date,
+        datePreset: req.query.datePreset,
+        today: req.query.today,
+      },
+      params
+    );
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+
+    const runSelect = async (includeNotes) => {
+      const notesCol = includeNotes ? ", a.notes" : "";
+      const photoCol = isExport ? ", 1 AS has_photo" : ", a.photo";
+      const selectSql = `a.id, a.person_id, COALESCE(NULLIF(a.name, ''), p.name) AS name, COALESCE(NULLIF(a.department, ''), p.department) AS department, a.event, a.method, a.point, a.device_time, a.status, a.archived${notesCol}${photoCol}`;
+
+      if (isExport) {
+        const [rows] = await pool.query(
+          `SELECT ${selectSql} FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql} ORDER BY a.device_time ${sortDir}, a.id ${sortDir} LIMIT ?`,
+          [...params, ATTENDANCE_EXPORT_MAX_ROWS]
+        );
+        return {
+          data: rows || [],
+          total: (rows || []).length,
+          page: 1,
+          pageSize: (rows || []).length,
+          totalPages: 1,
+        };
+      }
+
+      const [countRows] = await pool.query(
+        `SELECT COUNT(*) AS total FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql}`,
+        params
+      );
+      const total = Number(countRows?.[0]?.total || 0);
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const offset = (safePage - 1) * pageSize;
+
+      const [rows] = await pool.query(
+        `SELECT ${selectSql} FROM attendance a LEFT JOIN persons p ON p.id = a.person_id ${whereSql} ORDER BY a.device_time ${sortDir}, a.id ${sortDir} LIMIT ? OFFSET ?`,
+        [...params, pageSize, offset]
+      );
+
+      return {
+        data: rows || [],
+        total,
+        page: safePage,
+        pageSize,
+        totalPages,
+      };
+    };
+
+    try {
+      const result = await runSelect(true);
+      return res.json(result);
+    } catch (colErr) {
+      if (colErr && (colErr.code === "ER_BAD_FIELD_ERROR" || String(colErr.message || "").includes("notes"))) {
+        const result = await runSelect(false);
+        return res.json(result);
+      }
+      throw colErr;
+    }
+  } catch (err) {
+    console.error("[GET /api/field-attendance/records] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load field attendance records." } });
+  }
+});
+
+// GET /api/field-attendance/days — Paginated Day Summaries for Cards View (no Base64 photos transferred)
+app.get("/api/field-attendance/days", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(31, Math.max(1, parseInt(req.query.pageSize, 10) || 10));
+    const sortDir = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+    const search = String(req.query.search || "").trim();
+    const eventFilter = String(req.query.event || "").trim();
+    const departmentFilter = String(req.query.department || "").trim();
+
+    const params = [];
+    const clauses = buildFieldAttendanceWhereClauses(
+      {
+        search,
+        event: eventFilter,
+        department: departmentFilter,
+        date: req.query.date,
+        datePreset: req.query.datePreset,
+        today: req.query.today,
+      },
+      params
+    );
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+
+    // Single-pass GROUP BY gives totalDays, totalRecords, and ordered date_keys without scanning twice
+    const needsPersonJoin = Boolean(search || departmentFilter);
+    const fromSql = needsPersonJoin
+      ? "FROM attendance a LEFT JOIN persons p ON p.id = a.person_id"
+      : "FROM attendance a";
+    const [groupedDayRows] = await pool.query(
+      `SELECT DATE_FORMAT(a.device_time, '%Y-%m-%d') AS date_key, COUNT(*) AS cnt ${fromSql} ${whereSql} GROUP BY date_key ORDER BY date_key ${sortDir}`,
+      params
+    );
+
+    const allDayRows = (groupedDayRows || []).filter((r) => r.date_key);
+    const totalDays = allDayRows.length;
+    const totalRecords = allDayRows.reduce((sum, r) => sum + Number(r.cnt || 0), 0);
+    const totalPages = Math.max(1, Math.ceil(totalDays / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * pageSize;
+    const pageDateKeys = allDayRows.slice(startIdx, startIdx + pageSize).map((r) => r.date_key);
+
+    if (pageDateKeys.length === 0) {
+      return res.json({
+        days: [],
+        totalDays,
+        totalRecords,
+        page: safePage,
+        pageSize,
+        totalPages,
+      });
+    }
+
+    // Use indexed device_time range (minDate..maxDate) and lightweight length+prefix signature instead of full-BLOB MD5(photo)
+    const sortedPageDates = [...pageDateKeys].sort();
+    const minDate = sortedPageDates[0];
+    const maxDate = sortedPageDates[sortedPageDates.length - 1];
+    const pageDateSet = new Set(pageDateKeys);
+
+    const fetchDayMetadata = async (includeNotes) => {
+      const notesCol = includeNotes ? ", a.notes" : "";
+      const [metaRows] = await pool.query(
+        `SELECT a.id, a.person_id, COALESCE(NULLIF(a.name, ''), p.name) AS name, p.name AS person_name, COALESCE(NULLIF(a.department, ''), p.department) AS department, p.department AS person_department, a.event, a.method, a.point, a.device_time, a.status, CONCAT(OCTET_LENGTH(a.photo), ':', LEFT(a.photo, 96)) AS photo_hash${notesCol}
+         FROM attendance a
+         LEFT JOIN persons p ON p.id = a.person_id
+         WHERE a.device_time >= ? AND a.device_time <= ? AND a.person_id IS NOT NULL AND a.person_id != '' AND (a.archived IS NULL OR a.archived = 0) AND a.method != 'face' AND a.photo > ''
+         ORDER BY a.device_time ${sortDir}, a.id ${sortDir}`,
+        [`${minDate} 00:00:00`, `${maxDate} 23:59:59`]
+      );
+      return (metaRows || []).filter((r) => pageDateSet.has(extractDateKeyServer(r.device_time)));
+    };
+
+    let metaRows = [];
+    try {
+      metaRows = await fetchDayMetadata(true);
+    } catch (colErr) {
+      if (colErr && (colErr.code === "ER_BAD_FIELD_ERROR" || String(colErr.message || "").includes("notes"))) {
+        metaRows = await fetchDayMetadata(false);
+      } else {
+        throw colErr;
+      }
+    }
+
+    const groupedCards = groupFieldAttendanceCards(metaRows, { usePhotoHash: true });
+    const filteredCards = filterFieldAttendanceCardGroups(groupedCards, {
+      search,
+      event: eventFilter,
+      department: departmentFilter,
+    });
+
+    const summaryByDate = new Map();
+    for (const dateKey of pageDateKeys) {
+      summaryByDate.set(dateKey, {
+        dateKey,
+        cardCount: 0,
+        recordCount: 0,
+        timeInCount: 0,
+        timeOutCount: 0,
+        uniqueMembers: new Map(),
+      });
+    }
+
+    for (const card of filteredCards) {
+      const dateKey = extractDateKeyServer(card.device_time);
+      const bucket = summaryByDate.get(dateKey);
+      if (!bucket) continue;
+      bucket.cardCount += 1;
+      bucket.recordCount += (card.members || []).length;
+      if (card.event === "time-in") bucket.timeInCount += 1;
+      else bucket.timeOutCount += 1;
+
+      for (const m of card.members || []) {
+        const pid = String(m.person_id);
+        if (!bucket.uniqueMembers.has(pid)) {
+          bucket.uniqueMembers.set(pid, {
+            id: pid,
+            name: m.name || m.person_name || `Employee #${pid}`,
+          });
+        }
+      }
+    }
+
+    const days = pageDateKeys
+      .map((dateKey) => {
+        const b = summaryByDate.get(dateKey);
+        return {
+          dateKey: b.dateKey,
+          cardCount: b.cardCount,
+          recordCount: b.recordCount,
+          timeInCount: b.timeInCount,
+          timeOutCount: b.timeOutCount,
+          uniqueMembers: Array.from(b.uniqueMembers.values()),
+        };
+      })
+      .filter((d) => d.cardCount > 0);
+
+    return res.json({
+      days,
+      totalDays,
+      totalRecords,
+      page: safePage,
+      pageSize,
+      totalPages,
+    });
+  } catch (err) {
+    console.error("[GET /api/field-attendance/days] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load field attendance days." } });
+  }
+});
+
+// GET /api/field-attendance/day-cards — Lazily fetch full store photos for expanded day(s) only
+app.get("/api/field-attendance/day-cards", requireAdmin, async (req, res) => {
+  try {
+    const rawDates = String(req.query.dates || req.query.date || "")
+      .split(",")
+      .map((d) => d.trim())
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+    const uniqueDates = Array.from(new Set(rawDates)).slice(0, FIELD_DAY_CARDS_MAX_DATES);
+
+    if (uniqueDates.length === 0) {
+      return res.status(400).json({ error: { message: "At least one valid YYYY-MM-DD date is required." } });
+    }
+
+    const sortDir = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+    const search = String(req.query.search || "").trim();
+    const eventFilter = String(req.query.event || "").trim();
+    const departmentFilter = String(req.query.department || "").trim();
+
+    const sortedDates = [...uniqueDates].sort();
+    const minDate = sortedDates[0];
+    const maxDate = sortedDates[sortedDates.length - 1];
+    const dateSet = new Set(uniqueDates);
+
+    const fetchDayRows = async (includeNotes) => {
+      const notesCol = includeNotes ? ", a.notes" : "";
+      const [rows] = await pool.query(
+        `SELECT a.id, a.person_id, COALESCE(NULLIF(a.name, ''), p.name) AS name, p.name AS person_name, COALESCE(NULLIF(a.department, ''), p.department) AS department, p.department AS person_department, a.event, a.method, a.point, a.device_time, a.status, a.archived, a.photo${notesCol}
+         FROM attendance a
+         LEFT JOIN persons p ON p.id = a.person_id
+         WHERE a.device_time >= ? AND a.device_time <= ? AND a.person_id IS NOT NULL AND a.person_id != '' AND (a.archived IS NULL OR a.archived = 0) AND a.method != 'face' AND a.photo > ''
+         ORDER BY a.device_time ${sortDir}, a.id ${sortDir}`,
+        [`${minDate} 00:00:00`, `${maxDate} 23:59:59`]
+      );
+      return (rows || []).filter((r) => dateSet.has(extractDateKeyServer(r.device_time)));
+    };
+
+    let dayRows = [];
+    try {
+      dayRows = await fetchDayRows(true);
+    } catch (colErr) {
+      if (colErr && (colErr.code === "ER_BAD_FIELD_ERROR" || String(colErr.message || "").includes("notes"))) {
+        dayRows = await fetchDayRows(false);
+      } else {
+        throw colErr;
+      }
+    }
+
+    const groupedCards = groupFieldAttendanceCards(dayRows, { usePhotoHash: false });
+    const filteredCards = filterFieldAttendanceCardGroups(groupedCards, {
+      search,
+      event: eventFilter,
+      department: departmentFilter,
+    });
+
+    filteredCards.sort((a, b) => {
+      const timeA = a.device_time ? parseAttendanceTimestampMs(a.device_time) : 0;
+      const timeB = b.device_time ? parseAttendanceTimestampMs(b.device_time) : 0;
+      return sortDir === "ASC" ? timeA - timeB : timeB - timeA;
+    });
+
+    const cardsByDate = {};
+    for (const d of uniqueDates) {
+      cardsByDate[d] = [];
+    }
+    for (const card of filteredCards) {
+      const key = extractDateKeyServer(card.device_time);
+      if (!cardsByDate[key]) cardsByDate[key] = [];
+      cardsByDate[key].push(card);
+    }
+
+    return res.json({ cardsByDate });
+  } catch (err) {
+    console.error("[GET /api/field-attendance/day-cards] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load day cards." } });
+  }
+});
+
+// --- Payroll Lazy Loading Helpers & Endpoints ---
+function resolvePayrollDefaultCutoffServer(latestDeviceTime = null) {
+  let ymd = latestDeviceTime ? extractDateKeyServer(latestDeviceTime) : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+    ymd = getServerTodayKey();
+  }
+  const [year, month, day] = ymd.split("-").map(Number);
+  const pad = (n) => String(n).padStart(2, "0");
+  const yStr = String(year);
+  const mStr = pad(month);
+  if (day <= 15) {
+    return { startDate: `${yStr}-${mStr}-01`, endDate: `${yStr}-${mStr}-15` };
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return { startDate: `${yStr}-${mStr}-16`, endDate: `${yStr}-${mStr}-${pad(lastDay)}` };
+}
+
+function computePayrollAttendanceWindowServer(startDate, endDate, holidays = []) {
+  const hasHolidayInPeriod = (holidays || []).some((h) => {
+    const hd = extractDateKeyServer(h?.date || h?.holiday_date);
+    return /^\d{4}-\d{2}-\d{2}$/.test(hd) && hd >= startDate && hd <= endDate;
+  });
+
+  if (hasHolidayInPeriod) {
+    return {
+      from: `${shiftDateKeyServer(startDate, -14)} 00:00:00`,
+      to: `${shiftDateKeyServer(endDate, 14)} 23:59:59`,
+      hasHolidayLookback: true,
+    };
+  }
+
+  return {
+    from: `${startDate} 00:00:00`,
+    to: `${shiftDateKeyServer(endDate, 1)} 03:00:00`,
+    hasHolidayLookback: false,
+  };
+}
+
+// GET /api/payroll/period-data — Cutoff-scoped lazy loader for View Payroll
+app.get("/api/payroll/period-data", requireAdmin, async (req, res) => {
+  try {
+    let startDate = String(req.query.startDate || "").trim();
+    let endDate = String(req.query.endDate || "").trim();
+    const includeMeta =
+      String(req.query.includeMeta || "0").toLowerCase() === "1" ||
+      String(req.query.includeMeta || "").toLowerCase() === "true";
+
+    const hasValidDates = /^\d{4}-\d{2}-\d{2}$/.test(startDate) && /^\d{4}-\d{2}-\d{2}$/.test(endDate);
+    if (!hasValidDates) {
+      const [[latestRow]] = await pool.query("SELECT MAX(device_time) AS latest_time FROM attendance");
+      const resolved = resolvePayrollDefaultCutoffServer(latestRow?.latest_time || null);
+      startDate = resolved.startDate;
+      endDate = resolved.endDate;
+    }
+
+    if (startDate > endDate) {
+      return res.status(400).json({ error: { message: "startDate must be on or before endDate." } });
+    }
+
+    const periodKey = `${startDate}_to_${endDate}`;
+
+    // Load holidays (all if includeMeta, or scoped to cutoff) so we know whether ±14d holiday lookback is needed
+    let holidays = [];
+    let meta = null;
+
+    if (includeMeta) {
+      const [[personsRows], [deptRateRows], [settingsRows], [holidayRows]] = await Promise.all([
+        pool.query(
+          "SELECT id, name, department, daily_rate, late_penalty, sss, pag_ibig, philhealth, cash_advance FROM persons"
+        ),
+        pool.query("SELECT * FROM department_rates"),
+        pool.query("SELECT * FROM settings WHERE id = 1 LIMIT 1"),
+        pool.query("SELECT * FROM holidays"),
+      ]);
+      holidays = holidayRows || [];
+      meta = {
+        persons: personsRows || [],
+        departmentRates: deptRateRows || [],
+        settings: (settingsRows && settingsRows[0]) || {},
+        holidays,
+      };
+    } else {
+      const [holidayRows] = await pool.query(
+        "SELECT date, type, department, description FROM holidays WHERE date >= ? AND date <= ?",
+        [startDate, endDate]
+      );
+      holidays = holidayRows || [];
+    }
+
+    const attendanceWindow = computePayrollAttendanceWindowServer(startDate, endDate, holidays);
+
+    const [[attendanceRows], [payrollPeriodRows], [expenseRows]] = await Promise.all([
+      pool.query(
+        `SELECT id, person_id, name, event, method, device_time, attendance_work_date, status, ot_status, archived
+         FROM attendance
+         WHERE device_time >= ? AND device_time <= ?
+         ORDER BY device_time ASC, id ASC`,
+        [attendanceWindow.from, attendanceWindow.to]
+      ),
+      pool.query(
+        "SELECT * FROM payroll_periods WHERE period = ?",
+        [periodKey]
+      ),
+      pool.query(
+        `SELECT * FROM expenses
+         WHERE period = ?
+            OR (expense_date >= ? AND expense_date <= ?)
+            OR (expense_date IS NULL AND created_at >= ? AND created_at <= ?)`,
+        [periodKey, startDate, endDate, `${startDate} 00:00:00`, `${endDate} 23:59:59`]
+      ),
+    ]);
+
+    const responsePayload = {
+      period: { startDate, endDate, key: periodKey },
+      attendanceWindow,
+      attendance: attendanceRows || [],
+      payrollPeriods: payrollPeriodRows || [],
+      expenses: expenseRows || [],
+    };
+    if (meta) {
+      responsePayload.meta = meta;
+    }
+
+    return res.json(responsePayload);
+  } catch (err) {
+    console.error("[GET /api/payroll/period-data] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load payroll period data." } });
+  }
+});
+
+// POST /api/payroll/period-sync — Batch-sync only missing or changed non-released payroll_periods rows
+app.post("/api/payroll/period-sync", requireAdmin, async (req, res) => {
+  try {
+    const period = String(req.body?.period || "").trim();
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    if (!period) {
+      return res.status(400).json({ error: { message: "period is required." } });
+    }
+    if (rows.length === 0) {
+      const [existing] = await pool.query("SELECT * FROM payroll_periods WHERE period = ?", [period]);
+      return res.json({ payrollPeriods: existing || [], synced: 0 });
+    }
+
+    let synced = 0;
+    for (const r of rows) {
+      const personId = String(r?.person_id || "").trim();
+      if (!personId) continue;
+
+      const daysPresent = Number(r.days_present || 0);
+      const dailyRate = Number(r.daily_rate || 0);
+      const latePenalty = Number(r.late_penalty || 0);
+      const lateCount = Number(r.late_count || 0);
+      const gross = Number(r.gross || 0);
+      const totalLateDeduction = Number(r.total_late_deduction || 0);
+      const totalDeductions = Number(r.total_deductions || 0);
+      const net = Number(r.net || 0);
+
+      if (r.id) {
+        await pool.query(
+          `UPDATE payroll_periods
+           SET days_present = ?, daily_rate = ?, late_penalty = ?, late_count = ?,
+               gross = ?, total_late_deduction = ?, total_deductions = ?, net = ?,
+               updated_at = NOW()
+           WHERE id = ? AND (released = 0 OR released IS NULL)`,
+          [daysPresent, dailyRate, latePenalty, lateCount, gross, totalLateDeduction, totalDeductions, net, r.id]
+        );
+        synced += 1;
+      } else {
+        await pool.query(
+          `INSERT INTO payroll_periods
+            (id, person_id, period, days_present, daily_rate, late_penalty, late_count,
+             gross, total_late_deduction, total_deductions, net, released, created_at, updated_at)
+           VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NOW(), NOW())
+           ON DUPLICATE KEY UPDATE
+            days_present = IF(released = 1, days_present, VALUES(days_present)),
+            daily_rate = IF(released = 1, daily_rate, VALUES(daily_rate)),
+            late_penalty = IF(released = 1, late_penalty, VALUES(late_penalty)),
+            late_count = IF(released = 1, late_count, VALUES(late_count)),
+            gross = IF(released = 1, gross, VALUES(gross)),
+            total_late_deduction = IF(released = 1, total_late_deduction, VALUES(total_late_deduction)),
+            total_deductions = IF(released = 1, total_deductions, VALUES(total_deductions)),
+            net = IF(released = 1, net, VALUES(net)),
+            updated_at = IF(released = 1, updated_at, NOW())`,
+          [personId, period, daysPresent, dailyRate, latePenalty, lateCount, gross, totalLateDeduction, totalDeductions, net]
+        );
+        synced += 1;
+      }
+    }
+
+    const [updatedRows] = await pool.query("SELECT * FROM payroll_periods WHERE period = ?", [period]);
+    return res.json({ payrollPeriods: updatedRows || [], synced });
+  } catch (err) {
+    console.error("[POST /api/payroll/period-sync] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to sync payroll period." } });
+  }
+});
+
+// --- Dashboard, Released History, Activity Logs, 13th Month & Persons Lazy Endpoints ---
+
+function buildDashboardChartBucketsServer(dailyCountRows = [], todayKey = getServerTodayKey()) {
+  const [ty, tm, td] = todayKey.split("-").map(Number);
+  const pad = (n) => String(n).padStart(2, "0");
+  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  const dayMap = new Map();
+  for (const r of dailyCountRows || []) {
+    const dk = extractDateKeyServer(r.day_key);
+    if (dk) dayMap.set(dk, (dayMap.get(dk) || 0) + Number(r.cnt || 0));
+  }
+
+  // Last 30 days
+  const dayBuckets = [];
+  for (let i = 29; i >= 0; i--) {
+    const dt = new Date(Date.UTC(ty, tm - 1, td - i));
+    const key = `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+    const label = `${monthNames[dt.getUTCMonth()]} ${dt.getUTCDate()}`;
+    dayBuckets.push({ key, label, value: dayMap.get(key) || 0 });
+  }
+
+  // Last 12 weeks (Monday-based buckets)
+  const weekTotals = new Map();
+  for (const [dk, cnt] of dayMap.entries()) {
+    const parts = dk.split("-").map(Number);
+    if (parts.length !== 3) continue;
+    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    const mondayOffset = (d.getUTCDay() + 6) % 7;
+    const monday = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] - mondayOffset));
+    const wk = `${monday.getUTCFullYear()}-${pad(monday.getUTCMonth() + 1)}-${pad(monday.getUTCDate())}`;
+    weekTotals.set(wk, (weekTotals.get(wk) || 0) + cnt);
+  }
+  const weekBuckets = [];
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(Date.UTC(ty, tm - 1, td - i * 7));
+    const mondayOffset = (d.getUTCDay() + 6) % 7;
+    const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - mondayOffset));
+    const key = `${monday.getUTCFullYear()}-${pad(monday.getUTCMonth() + 1)}-${pad(monday.getUTCDate())}`;
+    const label = `${monthNames[monday.getUTCMonth()]} ${monday.getUTCDate()}`;
+    weekBuckets.push({ key, label, value: weekTotals.get(key) || 0 });
+  }
+
+  // Last 12 months
+  const monthTotals = new Map();
+  for (const [dk, cnt] of dayMap.entries()) {
+    const mk = dk.slice(0, 7);
+    monthTotals.set(mk, (monthTotals.get(mk) || 0) + cnt);
+  }
+  const monthBuckets = [];
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(Date.UTC(ty, tm - 1 - i, 1));
+    const key = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
+    const label = `${monthNames[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+    monthBuckets.push({ key, label, value: monthTotals.get(key) || 0 });
+  }
+
+  return { day: dayBuckets, week: weekBuckets, month: monthBuckets };
+}
+
+// GET /api/dashboard/summary — Pre-aggregated charts + today's attendance + paginated released feed (no 6m raw dump!)
+app.get("/api/dashboard/summary", requireAdmin, async (req, res) => {
+  try {
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.today || "").trim())
+      ? String(req.query.today).trim()
+      : getServerTodayKey();
+    const [ty, tm, td] = todayKey.split("-").map(Number);
+    const pad = (n) => String(n).padStart(2, "0");
+    const sixMonthsStart = new Date(Date.UTC(ty, tm - 7, td));
+    const sixMonthsKey = `${sixMonthsStart.getUTCFullYear()}-${pad(sixMonthsStart.getUTCMonth() + 1)}-${pad(sixMonthsStart.getUTCDate())} 00:00:00`;
+    const twelveMonthsStart = new Date(Date.UTC(ty, tm - 12, 1));
+    const twelveMonthsKey = `${twelveMonthsStart.getUTCFullYear()}-${pad(twelveMonthsStart.getUTCMonth() + 1)}-01 00:00:00`;
+    const todayStart = `${todayKey} 00:00:00`;
+    const todayEnd = `${todayKey} 23:59:59`;
+
+    const [[dailyCounts], [total6mRows], [todayRows], [personsRows], [settingsRows], [releasedFeedRows], [releasedCountRows]] =
+      await Promise.all([
+        pool.query(
+          `SELECT LEFT(device_time, 10) AS day_key, COUNT(*) AS cnt
+           FROM attendance
+           WHERE device_time >= ? AND (archived IS NULL OR archived = 0)
+           GROUP BY LEFT(device_time, 10)`,
+          [twelveMonthsKey]
+        ),
+        pool.query(
+          `SELECT COUNT(*) AS total
+           FROM attendance
+           WHERE device_time >= ? AND (archived IS NULL OR archived = 0)`,
+          [sixMonthsKey]
+        ),
+        pool.query(
+          `SELECT id, device_time, person_id, name, department, event, status, method, point, photo
+           FROM attendance
+           WHERE device_time >= ? AND device_time <= ? AND (archived IS NULL OR archived = 0)
+           ORDER BY device_time DESC, id DESC`,
+          [todayStart, todayEnd]
+        ),
+        pool.query(
+          `SELECT id, name, department, registration_photo
+           FROM persons
+           WHERE (archived IS NULL OR archived = 0)`
+        ),
+        pool.query("SELECT * FROM settings WHERE id = 1 LIMIT 1"),
+        pool.query(
+          `SELECT id, payroll_period_id, person_id, person_name, department, period, net, released_at, released_by, action
+           FROM payroll_released_history
+           ORDER BY released_at DESC, id DESC
+           LIMIT 10`
+        ),
+        pool.query("SELECT COUNT(*) AS total FROM payroll_released_history"),
+      ]);
+
+    const charts = buildDashboardChartBucketsServer(dailyCounts || [], todayKey);
+    const totalAttendance = Number(total6mRows?.[0]?.total || 0);
+    const totalReleasedCount = Number(releasedCountRows?.[0]?.total || 0);
+
+    return res.json({
+      today: todayKey,
+      charts,
+      totalAttendance,
+      todayAttendance: todayRows || [],
+      persons: personsRows || [],
+      totalEmployees: (personsRows || []).length,
+      settings: settingsRows?.[0] || null,
+      releasedHistory: releasedFeedRows || [],
+      releasedHistoryTotal: totalReleasedCount,
+    });
+  } catch (err) {
+    console.error("[GET /api/dashboard/summary] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load dashboard summary." } });
+  }
+});
+
+// GET /api/payroll/released-history — Server-side paginated Released Payroll History (omits detailed_attendance!)
+app.get("/api/payroll/released-history", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 10));
+    const search = String(req.query.search || "").trim();
+    const department = String(req.query.department || "").trim();
+    const period = String(req.query.period || "").trim();
+    const sortKeyRaw = String(req.query.sortKey || "released_at").trim();
+    const sortDir = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+    const isExport =
+      String(req.query.export || "0").toLowerCase() === "1" ||
+      String(req.query.export || "").toLowerCase() === "true";
+
+    const clauses = [];
+    const params = [];
+
+    if (search) {
+      const likeVal = `%${search}%`;
+      clauses.push(
+        "(LOWER(COALESCE(person_id, '')) LIKE LOWER(?) OR LOWER(COALESCE(person_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(department, '')) LIKE LOWER(?) OR LOWER(COALESCE(period, '')) LIKE LOWER(?) OR LOWER(COALESCE(released_by, '')) LIKE LOWER(?))"
+      );
+      params.push(likeVal, likeVal, likeVal, likeVal, likeVal);
+    }
+    if (department) {
+      clauses.push("department = ?");
+      params.push(department);
+    }
+    if (period) {
+      clauses.push("period = ?");
+      params.push(period);
+    }
+
+    const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sortMap = {
+      period: `period ${sortDir}, released_at DESC`,
+      released_at: `released_at ${sortDir}, id ${sortDir}`,
+      person_id: `person_id ${sortDir}, released_at DESC`,
+      name: `person_name ${sortDir}, released_at DESC`,
+      person_name: `person_name ${sortDir}, released_at DESC`,
+      department: `department ${sortDir}, released_at DESC`,
+      net: `net ${sortDir}, released_at DESC`,
+      gross: `gross ${sortDir}, released_at DESC`,
+    };
+    const orderSql = `ORDER BY ${sortMap[sortKeyRaw] || `released_at ${sortDir}, id ${sortDir}`}`;
+
+    const selectCols =
+      "id, payroll_period_id, person_id, person_name, department, period, days_present, daily_rate, late_penalty, late_count, gross, total_late_deduction, total_deductions, net, released, action, released_by, released_at";
+
+    if (isExport) {
+      const [rows] = await pool.query(
+        `SELECT ${selectCols} FROM payroll_released_history ${whereSql} ${orderSql} LIMIT 10000`,
+        params
+      );
+      return res.json({ data: rows || [], total: (rows || []).length });
+    }
+
+    const [[summaryRows], [deptRows], [periodRows]] = await Promise.all([
+      pool.query(
+        `SELECT COUNT(*) AS total, COALESCE(SUM(net), 0) AS total_net, COUNT(DISTINCT period) AS unique_periods
+         FROM payroll_released_history ${whereSql}`,
+        params
+      ),
+      pool.query(
+        "SELECT DISTINCT department FROM payroll_released_history WHERE department IS NOT NULL AND department != '' ORDER BY department ASC"
+      ),
+      pool.query(
+        "SELECT DISTINCT period FROM payroll_released_history WHERE period IS NOT NULL AND period != '' ORDER BY period DESC"
+      ),
+    ]);
+
+    const total = Number(summaryRows?.[0]?.total || 0);
+    const totalNet = Number(summaryRows?.[0]?.total_net || 0);
+    const uniquePeriodsCount = Number(summaryRows?.[0]?.unique_periods || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const [rows] = await pool.query(
+      `SELECT ${selectCols} FROM payroll_released_history ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
+      [...params, pageSize, offset]
+    );
+
+    return res.json({
+      data: rows || [],
+      total,
+      totalNet,
+      uniquePeriodsCount,
+      page: safePage,
+      pageSize,
+      totalPages,
+      departments: (deptRows || []).map((r) => r.department).filter(Boolean),
+      periods: (periodRows || []).map((r) => r.period).filter(Boolean),
+    });
+  } catch (err) {
+    console.error("[GET /api/payroll/released-history] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load released payroll history." } });
+  }
+});
+
+// GET /api/payroll/released-history/:id — Lazily fetch full payslip context for a single released record
+app.get("/api/payroll/released-history/:id", requireAdmin, async (req, res) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    if (!id) {
+      return res.status(400).json({ error: { message: "History record id is required." } });
+    }
+    const [histRows] = await pool.query(
+      "SELECT * FROM payroll_released_history WHERE id = ? LIMIT 1",
+      [id]
+    );
+    const record = histRows?.[0];
+    if (!record) {
+      return res.status(404).json({ error: { message: "Released payroll record not found." } });
+    }
+
+    const [[personRows], [settingsRows], [deptRateRows]] = await Promise.all([
+      pool.query(
+        "SELECT id, name, department, daily_rate, late_penalty, sss, pag_ibig, philhealth, cash_advance FROM persons WHERE id = ? LIMIT 1",
+        [record.person_id]
+      ),
+      pool.query("SELECT * FROM settings WHERE id = 1 LIMIT 1"),
+      pool.query(
+        "SELECT department, daily_rate, late_penalty, sss, pag_ibig, philhealth, sss_employer, pag_ibig_employer, philhealth_employer, ot_rate, regular_holiday_rate, special_holiday_rate, has_custom_workhours, morning_start, morning_end, afternoon_start, afternoon_end, on_time_until FROM department_rates"
+      ),
+    ]);
+
+    // Fetch ONLY cutoff-scoped attendance (±14 days for holiday pay eligibility), WITHOUT photo
+    let attendanceRows = [];
+    const periodStr = String(record.period || "");
+    if (periodStr.includes("_to_")) {
+      const [startStr, endStr] = periodStr.split("_to_");
+      if (/^\d{4}-\d{2}-\d{2}$/.test(startStr) && /^\d{4}-\d{2}-\d{2}$/.test(endStr)) {
+        const fromDt = `${shiftDateKeyServer(startStr, -14)} 00:00:00`;
+        const toDt = `${shiftDateKeyServer(endStr, 14)} 23:59:59`;
+        const [aRows] = await pool.query(
+          `SELECT id, person_id, event, device_time, attendance_work_date, status, ot_status, method, archived
+           FROM attendance
+           WHERE person_id = ? AND (archived IS NULL OR archived = 0) AND device_time >= ? AND device_time <= ?
+           ORDER BY device_time ASC, id ASC`,
+          [record.person_id, fromDt, toDt]
+        );
+        attendanceRows = aRows || [];
+      }
+    }
+
+    return res.json({
+      record,
+      person: personRows?.[0] || {
+        id: record.person_id,
+        name: record.person_name,
+        department: record.department,
+        daily_rate: record.daily_rate,
+        late_penalty: record.late_penalty,
+      },
+      settings: settingsRows?.[0] || {},
+      departmentRates: deptRateRows || [],
+      attendance: attendanceRows,
+    });
+  } catch (err) {
+    console.error("[GET /api/payroll/released-history/:id] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load payslip details." } });
+  }
+});
+
+// GET /api/payroll/activity-logs — Server-side paginated Payroll Activity Logs (10/page)
+app.get("/api/payroll/activity-logs", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 10));
+    const search = String(req.query.search || "").trim();
+    const sortKeyRaw = String(req.query.sortKey || "timestamp").trim();
+    const sortDir = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+    const isExport =
+      String(req.query.export || "0").toLowerCase() === "1" ||
+      String(req.query.export || "").toLowerCase() === "true";
+
+    const clauses = [];
+    const params = [];
+    if (search) {
+      const likeVal = `%${search}%`;
+      clauses.push(
+        "(LOWER(COALESCE(person_id, '')) LIKE LOWER(?) OR LOWER(COALESCE(payroll_period_id, '')) LIKE LOWER(?) OR LOWER(COALESCE(person_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(released_by, '')) LIKE LOWER(?) OR LOWER(COALESCE(action, '')) LIKE LOWER(?))"
+      );
+      params.push(likeVal, likeVal, likeVal, likeVal, likeVal);
+    }
+
+    const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sortMap = {
+      timestamp: `timestamp ${sortDir}, id ${sortDir}`,
+      person_name: `person_name ${sortDir}, timestamp DESC`,
+      released_by: `released_by ${sortDir}, timestamp DESC`,
+      action: `action ${sortDir}, timestamp DESC`,
+    };
+    const orderSql = `ORDER BY ${sortMap[sortKeyRaw] || `timestamp ${sortDir}, id ${sortDir}`}`;
+    const selectCols = "id, payroll_period_id, person_id, person_name, released_by, action, timestamp";
+
+    if (isExport) {
+      const [rows] = await pool.query(
+        `SELECT ${selectCols} FROM payroll_activity_logs ${whereSql} ${orderSql} LIMIT 10000`,
+        params
+      );
+      return res.json({ data: rows || [], total: (rows || []).length });
+    }
+
+    const [[countRow]] = await pool.query(
+      `SELECT COUNT(*) AS total FROM payroll_activity_logs ${whereSql}`,
+      params
+    );
+    const total = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const [rows] = await pool.query(
+      `SELECT ${selectCols} FROM payroll_activity_logs ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
+      [...params, pageSize, offset]
+    );
+
+    return res.json({
+      data: rows || [],
+      total,
+      page: safePage,
+      pageSize,
+      totalPages,
+    });
+  } catch (err) {
+    console.error("[GET /api/payroll/activity-logs] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load activity logs." } });
+  }
+});
+
+// GET /api/payroll/thirteenth-month-data — Year-scoped lazy loader for 13th Month Pay
+app.get("/api/payroll/thirteenth-month-data", requireAdmin, async (req, res) => {
+  try {
+    const year = Math.max(2027, parseInt(req.query.year, 10) || 2027);
+    const includeMeta =
+      String(req.query.includeMeta || "0").toLowerCase() === "1" ||
+      String(req.query.includeMeta || "").toLowerCase() === "true";
+
+    const yearPrefix = `${year}-%`;
+    const yearEndPattern = `%_to_${year}-%`;
+
+    const queries = [
+      pool.query(
+        `SELECT id, person_id, period, days_present, daily_rate, released
+         FROM payroll_periods
+         WHERE period LIKE ? OR period LIKE ?`,
+        [yearPrefix, yearEndPattern]
+      ),
+      pool.query(
+        "SELECT * FROM thirteenth_month_payouts WHERE year = ?",
+        [year]
+      ),
+    ];
+
+    if (includeMeta) {
+      queries.push(
+        pool.query("SELECT id, name, department, daily_rate, role, archived FROM persons"),
+        pool.query("SELECT department, daily_rate FROM department_rates")
+      );
+    }
+
+    const results = await Promise.all(queries);
+    const response = {
+      year,
+      payrollPeriods: results[0]?.[0] || [],
+      releasedPayouts: results[1]?.[0] || [],
+    };
+    if (includeMeta) {
+      response.meta = {
+        persons: results[2]?.[0] || [],
+        departmentRates: results[3]?.[0] || [],
+      };
+    }
+
+    return res.json(response);
+  } catch (err) {
+    console.error("[GET /api/payroll/thirteenth-month-data] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load 13th month data." } });
+  }
+});
+
+// GET /api/persons/list — Server-side paginated Persons list (omits descriptor & password; Present-today first)
+app.get("/api/persons/list", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 15));
+    const search = String(req.query.search || "").trim();
+    const department = String(req.query.department || "").trim();
+    const showArchived =
+      String(req.query.showArchived || "0").toLowerCase() === "1" ||
+      String(req.query.showArchived || "").toLowerCase() === "true";
+    const sortKey = String(req.query.sortKey || "created_at").trim();
+    const sortOrder = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "asc" : "desc";
+    const isExport =
+      String(req.query.export || "0").toLowerCase() === "1" ||
+      String(req.query.export || "").toLowerCase() === "true";
+    const todayKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.today || "").trim())
+      ? String(req.query.today).trim()
+      : getServerTodayKey();
+
+    const clauses = [showArchived ? "archived = 1" : "(archived IS NULL OR archived = 0)"];
+    const params = [];
+
+    if (search) {
+      const likeVal = `%${search}%`;
+      clauses.push("(LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(CAST(id AS CHAR)) LIKE LOWER(?))");
+      params.push(likeVal, likeVal);
+    }
+    if (department) {
+      clauses.push("department = ?");
+      params.push(department);
+    }
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+
+    const lightCols =
+      "id, name, department, daily_rate, late_penalty, phone_number, email, address, sex, sss, pag_ibig, philhealth, cash_advance, approved, archived, role, card_no, created_at, updated_at";
+
+    const [[personRows], [todayAttRows], [allIdRows]] = await Promise.all([
+      pool.query(`SELECT ${lightCols} FROM persons ${whereSql}`, params),
+      pool.query(
+        `SELECT person_id, event, device_time
+         FROM attendance
+         WHERE device_time >= ? AND device_time <= ? AND (archived IS NULL OR archived = 0)`,
+        [`${todayKey} 00:00:00`, `${todayKey} 23:59:59`]
+      ),
+      pool.query("SELECT id FROM persons"),
+    ]);
+
+    // Build today's presenceMap
+    const presenceMap = {};
+    for (const r of todayAttRows || []) {
+      const pid = String(r.person_id || "");
+      if (!pid) continue;
+      if (!presenceMap[pid]) {
+        presenceMap[pid] = { morning: false, afternoon: false, firstScan: null, hasAttendance: false, present: false };
+      }
+      const dtMs = parseAttendanceTimestampMs(r.device_time);
+      const timeMatch = String(r.device_time || "").match(/(\d{2}):(\d{2})/);
+      const hour = timeMatch ? Number(timeMatch[1]) : 0;
+      const evt = String(r.event || "").toLowerCase();
+      if (evt === "time-in" || evt === "time-out") {
+        if (hour < 12) presenceMap[pid].morning = true;
+        else presenceMap[pid].afternoon = true;
+      }
+      presenceMap[pid].hasAttendance = true;
+      if (!presenceMap[pid].firstScan || (dtMs > 0 && dtMs < parseAttendanceTimestampMs(presenceMap[pid].firstScan))) {
+        presenceMap[pid].firstScan = r.device_time;
+      }
+      presenceMap[pid].present = true;
+    }
+
+    // Sort: Present-today first (earliest firstScan ascending), then sortKey/sortOrder
+    const sorted = [...(personRows || [])].sort((a, b) => {
+      const aPres = Boolean(presenceMap[String(a.id)]?.present);
+      const bPres = Boolean(presenceMap[String(b.id)]?.present);
+      if (aPres !== bPres) return aPres ? -1 : 1;
+      if (aPres && bPres) {
+        const aTime = parseAttendanceTimestampMs(presenceMap[String(a.id)]?.firstScan) || Infinity;
+        const bTime = parseAttendanceTimestampMs(presenceMap[String(b.id)]?.firstScan) || Infinity;
+        if (aTime !== bTime) return aTime - bTime;
+      }
+      let aVal;
+      let bVal;
+      if (sortKey === "created_at") {
+        aVal = parseAttendanceTimestampMs(a.created_at) || 0;
+        bVal = parseAttendanceTimestampMs(b.created_at) || 0;
+      } else {
+        aVal = String(a[sortKey] || "").toLowerCase();
+        bVal = String(b[sortKey] || "").toLowerCase();
+      }
+      if (aVal < bVal) return sortOrder === "asc" ? -1 : 1;
+      if (aVal > bVal) return sortOrder === "asc" ? 1 : -1;
+      return 0;
+    });
+
+    // Compute nextAvailableId across ALL persons (active + archived)
+    const numericIds = (allIdRows || [])
+      .map((r) => (/^\d+$/.test(String(r.id || "").trim()) ? parseInt(String(r.id).trim(), 10) : null))
+      .filter((n) => n !== null && Number.isFinite(n));
+    const nextAvailableId = numericIds.length > 0 ? String(Math.max(...numericIds) + 1) : "EMP001";
+
+    const total = sorted.length;
+    if (isExport) {
+      return res.json({ data: sorted, total, nextAvailableId });
+    }
+
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * pageSize;
+    const pageSlice = sorted.slice(startIdx, startIdx + pageSize);
+
+    // Fetch registration_photo ONLY for the current page's IDs!
+    let pageData = pageSlice;
+    if (pageSlice.length > 0) {
+      const ids = pageSlice.map((p) => p.id);
+      const ph = ids.map(() => "?").join(", ");
+      const [photoRows] = await pool.query(
+        `SELECT id, registration_photo FROM persons WHERE id IN (${ph})`,
+        ids
+      );
+      const photoById = new Map((photoRows || []).map((r) => [String(r.id), r.registration_photo || null]));
+      pageData = pageSlice.map((p) => ({
+        ...p,
+        registration_photo: photoById.get(String(p.id)) || null,
+      }));
+    }
+
+    // Scope presenceMap to current page IDs
+    const pagePresence = {};
+    for (const p of pageData) {
+      const key = String(p.id);
+      if (presenceMap[key]) pagePresence[key] = presenceMap[key];
+    }
+
+    return res.json({
+      data: pageData,
+      presenceMap: pagePresence,
+      total,
+      page: safePage,
+      pageSize,
+      totalPages,
+      nextAvailableId,
+    });
+  } catch (err) {
+    console.error("[GET /api/persons/list] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load persons." } });
+  }
+});
+
+// GET /api/persons/descriptors — Lazily fetch face descriptors ONLY when uploading/editing a face photo
+app.get("/api/persons/descriptors", requireAdmin, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      "SELECT id, name, descriptor FROM persons WHERE descriptor IS NOT NULL"
+    );
+    return res.json({ data: rows || [] });
+  } catch (err) {
+    console.error("[GET /api/persons/descriptors] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load face descriptors." } });
+  }
+});
+
 // Serve Frontend with static caching to reduce unnecessary bandwidth downloads
 const staticDir = fs.existsSync(path.join(__dirname, "build"))
   ? path.join(__dirname, "build")
@@ -4991,5 +6477,11 @@ if (process.env.SKIP_SERVER_LISTEN !== "1") {
     dedupeDahuaAttendanceByPersonDay,
     fetchDahuaAttendanceRecordsWithFetcher,
     syncDeduplicatedAttendanceToDb,
+    computeAttendanceStatusServer,
+    groupFieldAttendanceCards,
+    filterFieldAttendanceCardGroups,
+    resolvePayrollDefaultCutoffServer,
+    computePayrollAttendanceWindowServer,
+    buildDashboardChartBucketsServer,
   };
 }

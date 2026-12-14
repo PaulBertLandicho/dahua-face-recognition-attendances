@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from "react";
 import * as XLSX from "xlsx";
 import Swal from "sweetalert2";
-import { supabase } from "../mysqlClient";
 import PayslipModal from "./PayslipModals/PayslipModal";
 import { getDetailedAttendance } from "./attendanceDetails";
+import {
+  fetchReleasedHistoryPage,
+  fetchReleasedHistoryDetail,
+} from "../utils/adminLazyApi";
 
 import {
   FiDownload,
@@ -55,7 +58,13 @@ function getPeriodDateVal(periodStr) {
 
 export default function ReleasedHistoryPayroll() {
   const [releasedPayrolls, setReleasedPayrolls] = useState([]);
-  const [activityLogsMap, setActivityLogsMap] = useState({});
+  const [totalRecords, setTotalRecords] = useState(0);
+  const [totalNetAmount, setTotalNetAmount] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [departmentOptions, setDepartmentOptions] = useState([]);
+  const [periodOptions, setPeriodOptions] = useState([]);
+  const [loadingPage, setLoadingPage] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [selected, setSelected] = useState(null);
   const [showPayslip, setShowPayslip] = useState(false);
   const [modalData, setModalData] = useState({
@@ -64,127 +73,83 @@ export default function ReleasedHistoryPayroll() {
     detailedAttendance: [],
     settings: {},
     payroll: null,
+    departmentRates: [],
   });
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
   const [periodFilter, setPeriodFilter] = useState("");
   const [sortKey, setSortKey] = useState("period");
   const [sortOrder, setSortOrder] = useState("desc");
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 10;
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearch, departmentFilter, periodFilter, sortKey, sortOrder]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let mounted = true;
+
     async function fetchReleased() {
-      // Fetch from payroll_released_history instead of payroll_periods
-      const { data, error } = await supabase
-        .from("payroll_released_history")
-        .select("*")
-        .order("released_at", { ascending: false })
-        .limit(2000);
-        
-      if (error) {
-        console.error("Error fetching released payrolls:", error);
-      }
-
-      const mappedData = (data || []).map((row) => ({
-        ...row,
-        person: {
-          id: row.person_id,
-          name: row.person_name,
-          department: row.department,
-        },
-      }));
-      setReleasedPayrolls(mappedData);
-
-      // Fetch activity logs to get action type if needed, though released_action is also available
+      setLoadingPage(true);
       try {
-        const { data: logs } = await supabase
-          .from("payroll_activity_logs")
-          .select("payroll_period_id, action")
-          .order("timestamp", { ascending: false });
-
-        // Create a map of payroll_period_id -> action (most recent action)
-        const logsMap = {};
-        (logs || []).forEach((log) => {
-          if (log.payroll_period_id && !logsMap[log.payroll_period_id]) {
-            logsMap[log.payroll_period_id] = log.action;
-          }
-        });
-        setActivityLogsMap(logsMap);
+        const res = await fetchReleasedHistoryPage(
+          {
+            page: currentPage,
+            pageSize: itemsPerPage,
+            search: debouncedSearch,
+            department: departmentFilter,
+            period: periodFilter,
+            sortKey,
+            sortOrder,
+          },
+          { signal: controller.signal }
+        );
+        if (!mounted) return;
+        const mappedData = (res.data || []).map((row) => ({
+          ...row,
+          person: {
+            id: row.person_id,
+            name: row.person_name,
+            department: row.department,
+          },
+        }));
+        setReleasedPayrolls(mappedData);
+        setTotalRecords(Number(res.total || 0));
+        setTotalNetAmount(Number(res.totalNet || 0));
+        setTotalPages(Math.max(1, Number(res.totalPages || 1)));
+        if (Array.isArray(res.departments)) {
+          setDepartmentOptions(res.departments);
+        }
+        if (Array.isArray(res.periods)) {
+          const sortedPeriods = [...res.periods].sort(
+            (a, b) => getPeriodDateVal(b) - getPeriodDateVal(a)
+          );
+          setPeriodOptions(sortedPeriods);
+        }
       } catch (err) {
-        console.error("Error fetching activity logs:", err);
+        if (err?.name === "AbortError") return;
+        console.error("Error fetching released payrolls:", err);
+      } finally {
+        if (mounted) setLoadingPage(false);
       }
     }
+
     fetchReleased();
-  }, []);
-
-  // Unique departments for filter dropdown
-  const departmentOptions = [
-    ...new Set(
-      releasedPayrolls.map((p) => p.person?.department).filter(Boolean),
-    ),
-  ];
-
-  // Unique cutoff periods for filter dropdown (sorted newest first)
-  const periodOptions = Array.from(
-    new Set(releasedPayrolls.map((p) => p.period).filter(Boolean))
-  ).sort((a, b) => getPeriodDateVal(b) - getPeriodDateVal(a));
-
-  // Filter pipeline: Search + Department + Payroll Cutoff Period
-  const filteredPayrolls = releasedPayrolls.filter((p) => {
-    const searchLower = search.toLowerCase();
-    const matchesSearch =
-      !search ||
-      (p.person_id && p.person_id.toLowerCase().includes(searchLower)) ||
-      (p.person?.name && p.person.name.toLowerCase().includes(searchLower)) ||
-      (p.person?.department && p.person.department.toLowerCase().includes(searchLower)) ||
-      (p.period && p.period.toLowerCase().includes(searchLower));
-
-    const matchesDept = !departmentFilter || (p.person?.department || "") === departmentFilter;
-    const matchesPeriod = !periodFilter || p.period === periodFilter;
-
-    return matchesSearch && matchesDept && matchesPeriod;
-  });
-
-  // Sorting
-  const sortedPayrollsFinal = [...filteredPayrolls].sort((a, b) => {
-    if (sortKey === "period") {
-      const aTime = getPeriodDateVal(a.period);
-      const bTime = getPeriodDateVal(b.period);
-      if (aTime !== bTime) {
-        return sortOrder === "asc" ? aTime - bTime : bTime - aTime;
-      }
-      return sortOrder === "asc"
-        ? (a.period || "").localeCompare(b.period || "")
-        : (b.period || "").localeCompare(a.period || "");
-    }
-    if (sortKey === "released_at") {
-      const aTime = a.released_at ? new Date(a.released_at).getTime() : 0;
-      const bTime = b.released_at ? new Date(b.released_at).getTime() : 0;
-      return sortOrder === "asc" ? aTime - bTime : bTime - aTime;
-    }
-    if (sortKey === "person_id") {
-      const aVal = (a.person_id || "").toLowerCase();
-      const bVal = (b.person_id || "").toLowerCase();
-      return sortOrder === "asc" ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-    }
-    if (sortKey === "name") {
-      const aVal = (a.person?.name || "").toLowerCase();
-      const bVal = (b.person?.name || "").toLowerCase();
-      return sortOrder === "asc" ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-    }
-    if (sortKey === "department") {
-      const aVal = (a.person?.department || "").toLowerCase();
-      const bVal = (b.person?.department || "").toLowerCase();
-      return sortOrder === "asc" ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-    }
-    if (sortKey === "net") {
-      const aVal = Number(a.net || 0);
-      const bVal = Number(b.net || 0);
-      return sortOrder === "asc" ? aVal - bVal : bVal - aVal;
-    }
-    const aVal = (a[sortKey] || "").toString().toLowerCase();
-    const bVal = (b[sortKey] || "").toString().toLowerCase();
-    return sortOrder === "asc" ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-  });
+    return () => {
+      mounted = false;
+      controller.abort();
+    };
+  }, [currentPage, debouncedSearch, departmentFilter, periodFilter, sortKey, sortOrder]);
 
   // Sorting handler
   const handleSort = (key) => {
@@ -196,61 +161,45 @@ export default function ReleasedHistoryPayroll() {
     }
   };
 
-  // Helper to open payslip modal with full data
+  // Lazily load full payslip context ONLY when clicking View
   const handleViewPayslip = async (payroll) => {
+    setSelected(payroll);
     setModalData({
       loading: true,
       person: null,
       detailedAttendance: [],
       settings: {},
       payroll: null,
+      departmentRates: [],
     });
     setShowPayslip(true);
-    // Fetch person details
-    const { data: person } = await supabase
-      .from("persons")
-      .select(
-        "id, name, department, daily_rate, late_penalty, sss, pag_ibig, philhealth, cash_advance, registration_photo",
-      )
-      .eq("id", payroll.person_id)
-      .single();
-    // Fetch settings
-    const { data: settings } = await supabase
-      .from("settings")
-      .select("*")
-      .eq("id", 1)
-      .single();
-    // Fetch department rates
-    const { data: deptRates } = await supabase
-      .from("department_rates")
-      .select(
-        "department, daily_rate, late_penalty, sss, pag_ibig, philhealth, ot_rate, regular_holiday_rate, special_holiday_rate",
-      );
-    // Fetch attendance for this period
-    let detailedAttendance = [];
-    let fullPayroll = null;
-    let allAttendance = [];
-    if (payroll.period && person) {
-      // Parse period string: yyyy-mm-dd_to_yyyy-mm-dd
 
-      const { data: attData } = await supabase
-        .from("attendance")
-        .select("id, person_id, event, device_time, photo, status, ot_status, method, archived")
-        .eq("person_id", payroll.person_id)
-        .eq("archived", 0)
-        .order("device_time", { ascending: true });
-      
-      allAttendance = attData || [];
-      detailedAttendance = getDetailedAttendance(
+    try {
+      const detail = await fetchReleasedHistoryDetail(payroll.id, payroll);
+      const person = detail.person || {
+        id: payroll.person_id,
+        name: payroll.person?.name || payroll.person_name,
+        department: payroll.person?.department || payroll.department,
+      };
+      const settings = detail.settings || {};
+      const deptRates = Array.isArray(detail.departmentRates) ? detail.departmentRates : [];
+      const allAttendance = Array.isArray(detail.attendance) ? detail.attendance : [];
+      const detailedAttendance = getDetailedAttendance(
         allAttendance,
         payroll.person_id,
-        settings || {},
+        settings,
+        deptRates,
+        person,
       );
 
-      const deptRate = (deptRates || []).find((d) => (d.department || "").toLowerCase() === (person.department || "").toLowerCase()) || {};
+      const deptRate =
+        deptRates.find(
+          (d) =>
+            (d.department || "").toLowerCase() ===
+            (person.department || "").toLowerCase(),
+        ) || {};
 
-      // Map the saved snake_case DB row to camelCase for the PayslipModal
-      fullPayroll = {
+      const fullPayroll = {
         ...payroll,
         dailyRate: Number(payroll.daily_rate || 0),
         daysPresent: Number(payroll.days_present || 0),
@@ -271,91 +220,101 @@ export default function ReleasedHistoryPayroll() {
           (person.pag_ibig ? Number(deptRate.pag_ibig_employer || 0) : 0) +
           (person.philhealth ? Number(deptRate.philhealth_employer || 0) : 0),
         cashAdvance: Number(person.cash_advance || 0),
-        otHours: 0, // You can extend this if OT is saved in history later
-        settings: settings || {}
+        otHours: 0,
+        settings,
       };
-    }
-    
-    setModalData({
-      loading: false,
-      person,
-      detailedAttendance,
-      settings,
-      payroll: fullPayroll,
-      allAttendance,
-    });
-    setSelected(fullPayroll);
-  };
 
-  // Export to Excel
-  const handleExportExcel = () => {
-    if (!Array.isArray(sortedPayrollsFinal) || sortedPayrollsFinal.length === 0) return;
-    const exportData = sortedPayrollsFinal.map((row) => ({
-      "Person ID": row.person_id,
-      "Employee Name": row.person?.name || "",
-      Department: row.person?.department || "",
-      "Cutoff Period": formatPeriod(row.period),
-      "Period Code": row.period || "",
-      "Days Present": row.days_present ?? "",
-      "Daily Rate (₱)": row.daily_rate ?? "",
-      "Late Penalty (₱)": row.late_penalty ?? "",
-      "Gross (₱)": row.gross ?? "",
-      "Net Payout (₱)": row.net ?? "",
-      "Released Date": row.released_at ? new Date(row.released_at).toLocaleString() : "",
-      "Status / Action": row.released_action || activityLogsMap[row.payroll_period_id || row.id] || "Released",
-    }));
-    if (exportData.length === 0) return;
-    const ws = XLSX.utils.json_to_sheet(exportData);
-
-    const colWidths = Object.keys(exportData[0]).map((key) => {
-      let maxLen = key ? String(key).length : 10;
-      exportData.forEach((row) => {
-        const val = row[key];
-        if (val !== undefined && val !== null) {
-          const len = String(val).length;
-          if (len > maxLen) maxLen = len;
-        }
+      setModalData({
+        loading: false,
+        person,
+        detailedAttendance,
+        settings,
+        departmentRates: deptRates,
+        payroll: fullPayroll,
+        allAttendance,
       });
-      return { wch: Math.max(maxLen + 4, 14) };
-    });
-    ws["!cols"] = colWidths;
-    if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
-
-    const wb = XLSX.utils.book_new();
-    const sheetName = periodFilter ? "Cutoff Payroll" : "Released Payrolls";
-    XLSX.utils.book_append_sheet(wb, ws, sheetName);
-    const filename = periodFilter
-      ? `released_payrolls_${String(periodFilter).replace(/[^\w-]/g, "_")}.xlsx`
-      : "released_payrolls_all_periods.xlsx";
-    XLSX.writeFile(wb, filename);
-
-    Swal.fire({
-      toast: true,
-      position: "top-end",
-      icon: "success",
-      title: `Exported Excel for ${periodFilter ? formatPeriod(periodFilter) : "All Cutoff Periods"}`,
-      showConfirmButton: false,
-      timer: 2500,
-      timerProgressBar: true,
-    });
+      setSelected(fullPayroll);
+    } catch (err) {
+      console.error("Failed to load released payslip detail:", err);
+      setShowPayslip(false);
+      setSelected(null);
+      Swal.fire("Error", err.message || "Could not load payslip details.", "error");
+    }
   };
 
-  // Pagination logic
-  const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 10;
+  // On-demand Excel export across all matching filtered records
+  const handleExportExcel = async () => {
+    if (exporting || totalRecords === 0) return;
+    setExporting(true);
+    try {
+      const res = await fetchReleasedHistoryPage({
+        search: debouncedSearch,
+        department: departmentFilter,
+        period: periodFilter,
+        sortKey,
+        sortOrder,
+        isExport: true,
+      });
+      const rowsToExport = Array.isArray(res.data) ? res.data : [];
+      if (rowsToExport.length === 0) return;
 
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [search, departmentFilter, periodFilter]);
+      const exportData = rowsToExport.map((row) => ({
+        "Person ID": row.person_id,
+        "Employee Name": row.person_name || "",
+        Department: row.department || "",
+        "Cutoff Period": formatPeriod(row.period),
+        "Period Code": row.period || "",
+        "Days Present": row.days_present ?? "",
+        "Daily Rate (₱)": row.daily_rate ?? "",
+        "Late Penalty (₱)": row.late_penalty ?? "",
+        "Gross (₱)": row.gross ?? "",
+        "Net Payout (₱)": row.net ?? "",
+        "Released Date": row.released_at ? new Date(row.released_at).toLocaleString() : "",
+        "Status / Action": row.action || row.released_action || "Released",
+      }));
+      const ws = XLSX.utils.json_to_sheet(exportData);
 
-  const activeRecords = sortedPayrollsFinal;
-  const totalRecords = activeRecords.length;
-  const totalPages = Math.ceil(totalRecords / itemsPerPage) || 1;
+      const colWidths = Object.keys(exportData[0]).map((key) => {
+        let maxLen = key ? String(key).length : 10;
+        exportData.forEach((row) => {
+          const val = row[key];
+          if (val !== undefined && val !== null) {
+            const len = String(val).length;
+            if (len > maxLen) maxLen = len;
+          }
+        });
+        return { wch: Math.max(maxLen + 4, 14) };
+      });
+      ws["!cols"] = colWidths;
+      if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+
+      const wb = XLSX.utils.book_new();
+      const sheetName = periodFilter ? "Cutoff Payroll" : "Released Payrolls";
+      XLSX.utils.book_append_sheet(wb, ws, sheetName);
+      const filename = periodFilter
+        ? `released_payrolls_${String(periodFilter).replace(/[^\w-]/g, "_")}.xlsx`
+        : "released_payrolls_all_periods.xlsx";
+      XLSX.writeFile(wb, filename);
+
+      Swal.fire({
+        toast: true,
+        position: "top-end",
+        icon: "success",
+        title: `Exported Excel for ${periodFilter ? formatPeriod(periodFilter) : "All Cutoff Periods"}`,
+        showConfirmButton: false,
+        timer: 2500,
+        timerProgressBar: true,
+      });
+    } catch (err) {
+      console.error("Failed to export released payrolls:", err);
+      Swal.fire("Export Error", err.message || "Could not export released payrolls.", "error");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const startIndex = (currentPage - 1) * itemsPerPage;
-  const currentRecords = activeRecords.slice(
-    startIndex,
-    startIndex + itemsPerPage,
-  );
+  const currentRecords = releasedPayrolls;
 
   return (
     <div className="released-payroll-history mx-auto pt-0 pb-6 px-0 max-w-full bg-white min-h-screen text-gray-800 font-sans">
@@ -395,7 +354,7 @@ export default function ReleasedHistoryPayroll() {
               Released Payslips
             </div>
             <div className="text-xl font-bold text-gray-800">
-              {filteredPayrolls.length} record(s)
+              {totalRecords} record(s)
             </div>
           </div>
         </div>
@@ -409,7 +368,7 @@ export default function ReleasedHistoryPayroll() {
               Total Net Amount Released
             </div>
             <div className="text-xl font-bold text-blue-700">
-              ₱{filteredPayrolls.reduce((sum, p) => sum + Number(p.net || 0), 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ₱{totalNetAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
           </div>
         </div>
@@ -600,7 +559,16 @@ export default function ReleasedHistoryPayroll() {
               </tr>
             </thead>
             <tbody>
-              {currentRecords.length === 0 ? (
+              {loadingPage ? (
+                <tr>
+                  <td
+                    colSpan={10}
+                    className="text-center py-16 px-5 text-gray-500 text-base"
+                  >
+                    Loading released payroll history...
+                  </td>
+                </tr>
+              ) : currentRecords.length === 0 ? (
                 <tr>
                   <td
                     colSpan={10}
@@ -666,7 +634,7 @@ export default function ReleasedHistoryPayroll() {
                       </td>
                       <td className="py-3.5 px-3.5 whitespace-nowrap">
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-semibold bg-[#237227]/10 text-[#237227] border border-[#237227]/20">
-                          {p.released_action || activityLogsMap[p.payroll_period_id || p.id] || "Released"}
+                          {p.action || p.released_action || "Released"}
                         </span>
                       </td>
                       <td className="py-3.5 px-3.5 text-gray-500 text-xs whitespace-nowrap">

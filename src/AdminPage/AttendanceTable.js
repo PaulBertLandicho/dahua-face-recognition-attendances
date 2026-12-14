@@ -1,32 +1,47 @@
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import { useLoading } from "../LoadingContext";
 import { supabase } from "../mysqlClient";
 import { getAttendanceStatus, determineAttendanceStatus } from "./attendanceUtils";
 import * as XLSX from "xlsx";
 import Swal from "sweetalert2";
 import { syncDahuaAttendance, deleteDahuaAttendance } from "../utils/dahuaApi";
-import { attendanceDateKey, attendanceTimestamp, formatAttendanceDateTime, parseAttendanceTime } from "../utils/attendanceTime";
+import { formatAttendanceDateTime, parseAttendanceTime } from "../utils/attendanceTime";
+import {
+  fetchAttendanceRecordsPage,
+  fetchAttendanceRecordsExport,
+} from "../utils/attendanceApi";
 import {
   FiSearch,
   FiDownload,
   FiArchive,
   FiRotateCcw,
-  FiX,
   FiRefreshCw,
   FiMapPin,
+  FiList,
+  FiCalendar,
 } from "react-icons/fi";
+
+function getLocalTodayKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
 
 export default function AttendanceTable() {
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
   const [methodFilter, setMethodFilter] = useState("");
-  const sortKey = "device_time";
   const [sortOrder, setSortOrder] = useState("desc");
-  const [selectedDate, setSelectedDate] = useState("");
+  const [selectedDate, setSelectedDate] = useState(() => getLocalTodayKey());
   const [showArchived, setShowArchived] = useState(false);
   const [records, setRecords] = useState([]);
+  const [totalRecords, setTotalRecords] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [isPageLoading, setIsPageLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [persons, setPersons] = useState([]);
+  const [departmentRates, setDepartmentRates] = useState([]);
   const [photoModal, setPhotoModal] = useState({ visible: false, src: "", title: "" });
   const { setLoading } = useLoading();
   const [settings, setSettings] = useState(null);
@@ -35,9 +50,42 @@ export default function AttendanceTable() {
   const itemsPerPage = 10;
   const [selectedRecords, setSelectedRecords] = useState(new Set());
 
+  const abortControllerRef = useRef(null);
+  const requestSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const setLoadingRef = useRef(setLoading);
+  setLoadingRef.current = setLoading;
+
+  // Debounce search text to avoid firing a server query on every keystroke
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  // Reset to page 1 whenever filters or sort change
   useEffect(() => {
     setCurrentPage(1);
-  }, [search, statusFilter, departmentFilter, methodFilter, selectedDate, showArchived, sortOrder]);
+    setSelectedRecords(new Set());
+  }, [debouncedSearch, statusFilter, departmentFilter, methodFilter, selectedDate, showArchived, sortOrder]);
+
+  // Clear selection when navigating between pages so unseen rows cannot be batch-deleted accidentally
+  useEffect(() => {
+    setSelectedRecords(new Set());
+  }, [currentPage]);
+
+  const personsById = useMemo(() => {
+    const map = new Map();
+    for (const p of persons) {
+      map.set(String(p.id), p);
+    }
+    return map;
+  }, [persons]);
+
+  const departmentOptions = useMemo(() => {
+    return Array.from(new Set(persons.map((p) => p.department).filter(Boolean)));
+  }, [persons]);
 
   const formatDateTime = (value) => {
     return formatAttendanceDateTime(value);
@@ -65,60 +113,132 @@ export default function AttendanceTable() {
     download: <FiDownload />,
     archive: <FiArchive />,
     restore: <FiRotateCcw />,
-    close: <FiX />,
   };
 
   const [syncingDahua, setSyncingDahua] = useState(false);
   const dahuaAttendanceSyncInFlightRef = useRef(false);
 
-  const fetchData = useCallback(async () => {
-    try {
-      setError(null);
-      const { data: attData, error: attErr } = await supabase
-        .from("attendance")
-        .select("id, person_id, name, event, method, point, device_time, status, archived, photo");
-      if (attErr) throw attErr;
-      const uniqueAttendance = Array.from(
-        new Map(
-          (attData || [])
-            .filter((record) => record.person_id)
-            .map((record) => {
-            const normalizedTime = record.device_time
-              ? (() => {
-                  const parsed = parseAttendanceTime(record.device_time);
-                  return parsed.wallClock
-                    ? record.device_time.slice(0, 19)
-                    : new Date(record.device_time).toISOString();
-                })()
-              : "";
-            return [
-              `${record.person_id || ""}|${record.event || ""}|${normalizedTime}`,
-              record,
-            ];
-            }),
-        ).values(),
-      );
-      setRecords(uniqueAttendance);
-      
-      const { data: personsData, error: personsErr } = await supabase
-        .from("persons")
-        .select("id, name, department, registration_photo");
-      if (personsErr) throw personsErr;
-      setPersons(personsData || []);
-      
-      const { data: settingsData, error: settingsErr } = await supabase
-        .from("settings")
-        .select("*")
-        .eq("id", 1)
-        .maybeSingle();
-      if (settingsErr) throw settingsErr;
-      setSettings(settingsData || null);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [setLoading]);
+  // Fetch reference metadata (persons, settings, department_rates) once on mount
+  useEffect(() => {
+    let active = true;
+    const loadReferenceData = async () => {
+      try {
+        const [personsRes, settingsRes, deptRatesRes] = await Promise.all([
+          supabase.from("persons").select("id, name, department, registration_photo"),
+          supabase.from("settings").select("*").eq("id", 1).maybeSingle(),
+          supabase
+            .from("department_rates")
+            .select("department, has_custom_workhours, morning_start, morning_end, afternoon_start, afternoon_end, on_time_until"),
+        ]);
+
+        if (!active) return;
+        if (personsRes.error) throw personsRes.error;
+        if (settingsRes.error) throw settingsRes.error;
+
+        setPersons(personsRes.data || []);
+        setSettings(settingsRes.data || null);
+        if (!deptRatesRes.error && Array.isArray(deptRatesRes.data)) {
+          setDepartmentRates(deptRatesRes.data);
+        }
+      } catch (err) {
+        if (active) setError(err.message);
+      }
+    };
+
+    loadReferenceData();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const fetchAttendancePageData = useCallback(
+    async (pageToLoad, { silent = false } = {}) => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const reqId = ++requestSeqRef.current;
+
+      if (!silent) {
+        setIsPageLoading(true);
+      }
+
+      try {
+        setError(null);
+        const result = await fetchAttendanceRecordsPage(
+          {
+            page: pageToLoad,
+            pageSize: itemsPerPage,
+            search: debouncedSearch,
+            status: statusFilter,
+            department: departmentFilter,
+            method: methodFilter,
+            date: selectedDate,
+            archived: showArchived,
+            sortOrder,
+          },
+          { signal: controller.signal }
+        );
+
+        if (reqId !== requestSeqRef.current) return;
+
+        const nextRows = Array.isArray(result?.data) ? result.data : [];
+        const nextTotal = Number(result?.total || 0);
+        const nextTotalPages = Math.max(1, Number(result?.totalPages || Math.ceil(nextTotal / itemsPerPage) || 1));
+
+        setRecords(nextRows);
+        setTotalRecords(nextTotal);
+        setTotalPages(nextTotalPages);
+
+        if (result?.page && Number(result.page) !== pageToLoad) {
+          setCurrentPage(Number(result.page));
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (reqId !== requestSeqRef.current) return;
+        setError(err.message || "Failed to load attendance records.");
+      } finally {
+        if (reqId === requestSeqRef.current) {
+          setIsPageLoading(false);
+          if (!hasLoadedOnceRef.current) {
+            hasLoadedOnceRef.current = true;
+            setLoadingRef.current(false);
+          }
+        }
+      }
+    },
+    [
+      itemsPerPage,
+      debouncedSearch,
+      statusFilter,
+      departmentFilter,
+      methodFilter,
+      selectedDate,
+      showArchived,
+      sortOrder,
+    ]
+  );
+
+  // Fetch active page whenever page number or filters change
+  useEffect(() => {
+    fetchAttendancePageData(currentPage);
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
+  }, [currentPage, fetchAttendancePageData]);
+
+  // Silent background refresh of ONLY the current page (10 records) every 60 seconds
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        fetchAttendancePageData(currentPage, { silent: true });
+      }
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, [currentPage, fetchAttendancePageData]);
 
   const handleSyncDahuaAttendance = async () => {
     if (dahuaAttendanceSyncInFlightRef.current) return;
@@ -156,7 +276,7 @@ export default function AttendanceTable() {
         buttonsStyling: false,
       });
 
-      await fetchData();
+      await fetchAttendancePageData(currentPage);
     } catch (err) {
       Swal.fire({
         icon: "error",
@@ -175,12 +295,6 @@ export default function AttendanceTable() {
       setSyncingDahua(false);
     }
   };
-
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) fetchData(); }, 60_000); 
-    return () => clearInterval(interval);
-  }, [fetchData]);
 
   function openPhotoModal(src, title) {
     if (!src) return;
@@ -361,6 +475,7 @@ export default function AttendanceTable() {
         prev.map((r) => (r.id === rec.id ? { ...r, device_time: updatedTime, event, status: updatedStatus } : r))
       );
       showToast("Attendance updated successfully!");
+      fetchAttendancePageData(currentPage, { silent: true });
     } catch (e) {
       console.error('handleEdit failed', e);
       Swal.fire({
@@ -374,6 +489,14 @@ export default function AttendanceTable() {
         },
         buttonsStyling: false,
       });
+    }
+  };
+
+  const refreshAfterRemoval = (removedCount = 1) => {
+    if (records.length <= removedCount && currentPage > 1) {
+      setCurrentPage((p) => Math.max(1, p - 1));
+    } else {
+      fetchAttendancePageData(currentPage, { silent: true });
     }
   };
 
@@ -413,10 +536,8 @@ export default function AttendanceTable() {
           buttonsStyling: false,
         });
       } else {
-        setRecords((prev) =>
-          prev.map((r) => (r.id === rec.id ? { ...r, archived: true } : r))
-        );
         showToast("Attendance archived successfully!");
+        refreshAfterRemoval(1);
       }
     }
   };
@@ -439,10 +560,8 @@ export default function AttendanceTable() {
         buttonsStyling: false,
       });
     } else {
-      setRecords((prev) =>
-        prev.map((r) => (r.id === rec.id ? { ...r, archived: false } : r))
-      );
       showToast("Attendance restored successfully!");
+      refreshAfterRemoval(1);
     }
   };
 
@@ -478,8 +597,8 @@ export default function AttendanceTable() {
         throw new Error(dbError.message || "Could not delete the website record.");
       }
 
-      setRecords((prev) => prev.filter((record) => record.id !== rec.id));
       showToast("Attendance deleted from Dahua successfully!");
+      refreshAfterRemoval(1);
     } catch (err) {
       Swal.fire({
         title: "Delete failed",
@@ -540,7 +659,6 @@ export default function AttendanceTable() {
         if (dbError) throw new Error(dbError.message || "Could not delete the website record.");
         
         successCount++;
-        setRecords((prev) => prev.filter((record) => record.id !== rec.id));
       } catch (err) {
         failCount++;
         console.error("Failed to delete record:", rec.id, err);
@@ -554,92 +672,18 @@ export default function AttendanceTable() {
     } else {
       showToast(`Successfully deleted ${successCount} record(s) from Dahua!`);
     }
-  };
-
-  const filteredRecords = records.filter((r) => {
-    if (r.archived) return false;
-    const person = persons.find((p) => String(p.id) === String(r.person_id)) || {};
-    const matchesSearch =
-      !search ||
-      (person.name &&
-        person.name.toLowerCase().includes(search.toLowerCase())) ||
-      (r.person_id && r.person_id.toLowerCase().includes(search.toLowerCase()));
-    const matchesStatus = !statusFilter || getAttendanceStatus({ ...r, department: r.department || person.department }, settings) === statusFilter;
-    const matchesDept =
-      !departmentFilter || (person.department || "") === departmentFilter;
-    const normalizedRecordMethod = String(r.method || "")
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, "-");
-    const matchesMethod =
-      !methodFilter || normalizedRecordMethod === methodFilter.toLowerCase();
-    const recordDate = r.device_time ? attendanceDateKey(r.device_time) : null;
-    const matchesDate = !selectedDate || recordDate === selectedDate;
-    return matchesSearch && matchesStatus && matchesDept && matchesMethod && matchesDate;
-  });
-
-  const methodPriority = (m) => {
-    const norm = String(m || "").trim().toLowerCase().replace(/\s+/g, "-");
-    if (norm === "face") return 1;
-    if (norm === "field-site") return 2;
-    if (norm === "admin-entry") return 3;
-    return 4;
-  };
-
-  const sortedRecords = [...filteredRecords].sort((a, b) => {
-    const methodDiff = methodPriority(a.method) - methodPriority(b.method);
-    if (methodDiff !== 0) return methodDiff;
-
-    let aVal, bVal;
-    if (sortKey === "device_time") {
-      aVal = attendanceTimestamp(a.device_time);
-      bVal = attendanceTimestamp(b.device_time);
-    } else if (sortKey === "name") {
-      const aPerson = persons.find((p) => p.id === a.person_id) || {};
-      const bPerson = persons.find((p) => p.id === b.person_id) || {};
-      aVal = (aPerson.name || "").toLowerCase();
-      bVal = (bPerson.name || "").toLowerCase();
-    } else if (sortKey === "department") {
-      const aPerson = persons.find((p) => p.id === a.person_id) || {};
-      const bPerson = persons.find((p) => p.id === b.person_id) || {};
-      aVal = (aPerson.department || "").toLowerCase();
-      bVal = (bPerson.department || "").toLowerCase();
-    } else {
-      aVal = (a[sortKey] || "").toLowerCase();
-      bVal = (b[sortKey] || "").toLowerCase();
+    if (successCount > 0) {
+      refreshAfterRemoval(successCount);
     }
-    if (aVal < bVal) return sortOrder === "asc" ? -1 : 1;
-    if (aVal > bVal) return sortOrder === "asc" ? 1 : -1;
-    return 0;
-  });
+  };
 
-  const archivedRecords = [...records]
-    .filter((r) => r.archived)
-    .filter((r) => {
-      const normMethod = String(r.method || "").trim().toLowerCase().replace(/\s+/g, "-");
-      if (methodFilter && normMethod !== methodFilter.toLowerCase()) {
-        return false;
-      }
-      if (!selectedDate) return true;
-      const rd = r.device_time ? attendanceDateKey(r.device_time) : null;
-      return rd === selectedDate;
-    })
-    .sort((a, b) => {
-      const methodDiff = methodPriority(a.method) - methodPriority(b.method);
-      if (methodDiff !== 0) return methodDiff;
-      return new Date(b.device_time) - new Date(a.device_time);
-    });
-
-  const activeRecords = showArchived ? archivedRecords : sortedRecords;
-  const totalRecords = activeRecords.length;
-  const totalPages = Math.ceil(totalRecords / itemsPerPage) || 1;
   const startIndex = (currentPage - 1) * itemsPerPage;
-  const currentRecords = activeRecords.slice(startIndex, startIndex + itemsPerPage);
+  const currentRecords = records;
 
   const handleToggleSelectAll = (e) => {
     if (e.target.checked) {
-      const allIds = activeRecords.map(r => r.id);
-      setSelectedRecords(new Set(allIds));
+      const pageIds = currentRecords.map((r) => r.id);
+      setSelectedRecords(new Set(pageIds));
     } else {
       setSelectedRecords(new Set());
     }
@@ -665,40 +709,74 @@ export default function AttendanceTable() {
     { key: "method", label: "Attendance Method" },
   ];
 
-  const handleExportExcel = () => {
-    if (!Array.isArray(sortedRecords) || !Array.isArray(persons)) return;
-    const exportData = sortedRecords.map((row) => {
-      const person = persons.find((p) => p.id === row.person_id) || {};
-      return {
-        "Date & Time": row.device_time ? formatDateTime(row.device_time) : "",
-        "Person ID": row.person_id || "",
-        "Employee Name": person.name || "",
-        Department: person.department || "",
-        "Attendance Event": row.event || "",
-        "Attendance Status": getAttendanceStatus({ ...row, department: row.department || person.department }, settings) || row.status || "",
-        "Attendance Method": row.method || "",
-      };
-    });
-    if (exportData.length === 0) return;
-    const ws = XLSX.utils.json_to_sheet(exportData);
-
-    const colWidths = Object.keys(exportData[0]).map((key) => {
-      let maxLen = key ? String(key).length : 10;
-      exportData.forEach((row) => {
-        const val = row[key];
-        if (val !== undefined && val !== null) {
-          const len = String(val).length;
-          if (len > maxLen) maxLen = len;
-        }
+  const handleExportExcel = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const result = await fetchAttendanceRecordsExport({
+        search: debouncedSearch,
+        status: statusFilter,
+        department: departmentFilter,
+        method: methodFilter,
+        date: selectedDate,
+        archived: showArchived,
+        sortOrder,
       });
-      return { wch: Math.max(maxLen + 4, 14) };
-    });
-    ws["!cols"] = colWidths;
-    if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+      const exportRows = Array.isArray(result?.data) ? result.data : [];
+      if (exportRows.length === 0) {
+        showToast("No attendance records to export.", "info");
+        return;
+      }
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Attendance Records");
-    XLSX.writeFile(wb, "attendance_records.xlsx");
+      const exportData = exportRows.map((row) => {
+        const person = personsById.get(String(row.person_id)) || {};
+        return {
+          "Date & Time": row.device_time ? formatDateTime(row.device_time) : "",
+          "Person ID": row.person_id || "",
+          "Employee Name": person.name || row.name || "",
+          Department: person.department || row.department || "",
+          "Attendance Event": row.event || "",
+          "Attendance Status":
+            getAttendanceStatus(
+              { ...row, department: row.department || person.department },
+              settings,
+              departmentRates
+            ) ||
+            row.status ||
+            "",
+          "Attendance Method": row.method || "",
+        };
+      });
+
+      const ws = XLSX.utils.json_to_sheet(exportData);
+
+      const colWidths = Object.keys(exportData[0]).map((key) => {
+        let maxLen = key ? String(key).length : 10;
+        exportData.forEach((row) => {
+          const val = row[key];
+          if (val !== undefined && val !== null) {
+            const len = String(val).length;
+            if (len > maxLen) maxLen = len;
+          }
+        });
+        return { wch: Math.max(maxLen + 4, 14) };
+      });
+      ws["!cols"] = colWidths;
+      if (ws["!ref"]) ws["!autofilter"] = { ref: ws["!ref"] };
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Attendance Records");
+      XLSX.writeFile(wb, "attendance_records.xlsx");
+    } catch (err) {
+      Swal.fire({
+        title: "Export Failed",
+        text: err.message || "Could not export attendance records.",
+        icon: "error",
+        confirmButtonText: "OK",
+      });
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -820,9 +898,7 @@ export default function AttendanceTable() {
             className="py-2 px-3 text-[0.85rem] rounded-md border border-[#dce3dd] bg-white text-[#2c382d] cursor-pointer min-w-[130px] outline-none focus:border-[#237227] focus:ring-0 transition-colors"
           >
             <option value="">All Departments</option>
-            {Array.from(
-              new Set(persons.map((p) => p.department).filter(Boolean))
-            ).map((dept) => (
+            {departmentOptions.map((dept) => (
               <option key={dept} value={dept}>
                 {dept}
               </option>
@@ -844,14 +920,6 @@ export default function AttendanceTable() {
             onChange={(e) => setSelectedDate(e.target.value)}
             className="py-2 px-3 text-[0.85rem] rounded-md border border-[#dce3dd] bg-white text-[#2c382d] cursor-pointer min-w-[130px] outline-none focus:border-[#237227] focus:ring-0 transition-colors"
           />
-          {selectedDate && (
-            <button
-              onClick={() => setSelectedDate("")}
-              className="py-1.5 px-2.5 rounded-md border-none text-xs font-semibold cursor-pointer inline-flex items-center gap-1 bg-[#f6f8f6] text-[#2c382d] whitespace-nowrap ml-1 outline-none focus:outline-none"
-            >
-              {Icons.close} Clear
-            </button>
-          )}
           <button
             aria-label="Toggle sort order"
             onClick={() => setSortOrder((s) => (s === "asc" ? "desc" : "asc"))}
@@ -863,8 +931,29 @@ export default function AttendanceTable() {
 
         <div className="flex gap-2.5 flex-nowrap items-center">
           <div className="inline-flex items-center justify-center py-[7px] px-3.5 rounded-md bg-white border border-[#237227] text-[#237227] text-[0.85rem] font-semibold whitespace-nowrap">
-            {(showArchived ? archivedRecords.length : sortedRecords.length) + " records"}
+            {totalRecords + " records"}
           </div>
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedDate((prev) => (prev ? "" : getLocalTodayKey()))
+            }
+            className={`inline-flex items-center gap-1.5 py-2 px-4 rounded-md text-[0.85rem] font-semibold cursor-pointer whitespace-nowrap border border-[#237227] shadow-[0_1px_2px_rgba(0,0,0,0.03)] outline-none focus:outline-none ${
+              !selectedDate
+                ? "bg-[#f0f7f0] text-[#237227]"
+                : "bg-white text-[#237227]"
+            }`}
+          >
+            {selectedDate ? (
+              <>
+                <FiList /> Show All Records
+              </>
+            ) : (
+              <>
+                <FiCalendar /> Show Today
+              </>
+            )}
+          </button>
           <button
             onClick={() => setShowArchived((a) => !a)}
             className="inline-flex items-center gap-1.5 py-2 px-4 rounded-md text-[0.85rem] font-semibold cursor-pointer whitespace-nowrap bg-white text-[#237227] border border-[#237227] shadow-[0_1px_2px_rgba(0,0,0,0.03)] outline-none focus:outline-none"
@@ -873,9 +962,10 @@ export default function AttendanceTable() {
           </button>
           <button
             onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 py-2 px-4 rounded-md text-[0.85rem] font-semibold cursor-pointer whitespace-nowrap bg-[#237227] text-white shadow-[0_1px_4px_rgba(35,114,39,0.2)] border-none outline-none focus:outline-none"
+            disabled={exporting}
+            className="inline-flex items-center gap-1.5 py-2 px-4 rounded-md text-[0.85rem] font-semibold cursor-pointer whitespace-nowrap bg-[#237227] text-white shadow-[0_1px_4px_rgba(35,114,39,0.2)] border-none disabled:opacity-70 disabled:cursor-not-allowed outline-none focus:outline-none"
           >
-            {Icons.download} Export Excel
+            {Icons.download} {exporting ? "Exporting..." : "Export Excel"}
           </button>
           {selectedRecords.size > 0 && (
             <button
@@ -896,7 +986,12 @@ export default function AttendanceTable() {
       </div>
 
       {/* Table */}
-      <div className="rounded-2xl overflow-hidden shadow-[0_2px_14px_rgba(44,56,45,0.06)] bg-white border-none min-h-[540px] flex flex-col justify-between">
+      <div className="relative rounded-2xl overflow-hidden shadow-[0_2px_14px_rgba(44,56,45,0.06)] bg-white border-none min-h-[540px] flex flex-col justify-between">
+        {isPageLoading && currentRecords.length > 0 && (
+          <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-center py-2 bg-[#f0f7f0]/95 border-b border-[#c3e3c3] text-[#237227] text-xs font-semibold">
+            Loading page {currentPage}...
+          </div>
+        )}
         <div className="overflow-x-auto flex-1">
           <table className="w-full border-collapse text-[0.875rem] min-w-[1200px]">
             <thead>
@@ -905,7 +1000,7 @@ export default function AttendanceTable() {
                   <input 
                     type="checkbox" 
                     onChange={handleToggleSelectAll} 
-                    checked={activeRecords.length > 0 && selectedRecords.size === activeRecords.length}
+                    checked={currentRecords.length > 0 && selectedRecords.size === currentRecords.length}
                     className="cursor-pointer rounded border-gray-300 text-[#237227] focus:ring-[#237227]"
                   />
                 </th>
@@ -920,17 +1015,23 @@ export default function AttendanceTable() {
               </tr>
             </thead>
             <tbody>
-              {currentRecords.length === 0 ? (
+              {isPageLoading && currentRecords.length === 0 ? (
                 <tr>
-                  <td colSpan={columns.length + 1} className="text-center py-[72px] px-5 text-[#677368] text-base">
+                  <td colSpan={columns.length + 2} className="text-center py-[72px] px-5 text-[#677368] text-base">
+                    Loading attendance records...
+                  </td>
+                </tr>
+              ) : currentRecords.length === 0 ? (
+                <tr>
+                  <td colSpan={columns.length + 2} className="text-center py-[72px] px-5 text-[#677368] text-base">
                     {showArchived
                       ? "No archived attendance records found."
                       : "No attendance records found."}
                   </td>
                 </tr>
               ) : (
-                currentRecords.map((row, idx) => {
-                  const person = persons.find((p) => String(p.id) === String(row.person_id)) || {};
+                currentRecords.map((row) => {
+                  const person = personsById.get(String(row.person_id)) || {};
                   
                   return (
                     <tr key={row.id} className="odd:bg-white even:bg-[#f9fafb]">
@@ -954,7 +1055,7 @@ export default function AttendanceTable() {
                                       src={displayPhoto}
                                       alt="attendance record"
                                       className="w-[52px] h-[52px] object-cover rounded-[10px] border-2 border-[#edf2ee] shadow-[0_2px_6px_rgba(0,0,0,0.06)] cursor-pointer hover:border-[#237227] transition-all"
-                                      onClick={() => openPhotoModal(displayPhoto, (person.name || row.person_id) + (row.photo ? " (Store Proof)" : ""))}
+                                      onClick={() => openPhotoModal(displayPhoto, (person.name || row.name || row.person_id) + (row.photo ? " (Store Proof)" : ""))}
                                     />
                                     {row.photo && (
                                       <span className="absolute -bottom-1 -right-1 bg-[#237227] text-white text-[8px] font-bold px-1 py-0.2 rounded-full shadow">
@@ -980,9 +1081,9 @@ export default function AttendanceTable() {
                         }
                         
                         let value = row[col.key];
-                        if (col.key === "name") value = person.name || "";
-                        if (col.key === "department") value = person.department || "";
-                        if (col.key === "status") value = getAttendanceStatus({ ...row, department: row.department || person.department }, settings);
+                        if (col.key === "name") value = person.name || row.name || "";
+                        if (col.key === "department") value = person.department || row.department || "";
+                        if (col.key === "status") value = getAttendanceStatus({ ...row, department: row.department || person.department }, settings, departmentRates);
                         if (col.key === "device_time" && row[col.key]) value = formatDateTime(row[col.key]);
                         if (col.key === "shift") {
                           if (!settings) value = "N/A";
