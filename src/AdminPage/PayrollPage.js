@@ -4,7 +4,8 @@ import Swal from "sweetalert2";
 import { calculatePayroll, calculateTieredLateDeduction } from "./Payroll";
 import PayslipModal from "./PayslipModals/PayslipModal";
 import { getDetailedAttendance, saveOtStatusLocal } from "./attendanceDetails";
-import { generateAllPayslipsPdf } from "./PayslipModals/generatePayslipPdf";
+import { generateAllPayslipsPdf, isChunkLoadError } from "./PayslipModals/generatePayslipPdf";
+import { clearAppCachesAndReload } from "../registerServiceWorker";
 import { hasHolidayPayEligibility } from "../utils/holidayPayEligibility";
 import { getPhHolidaysForRange, normalizeHolidayDate } from "../utils/phHolidays";
 import * as XLSX from "xlsx";
@@ -2268,15 +2269,17 @@ export default function PayrollPage() {
           },
         ];
 
+        const allLateItemsForPdf = (detailedAttendance || []).flatMap(
+          (rec) => (Array.isArray(rec?.lateDetails) ? rec.lateDetails : []),
+        );
         const lateDeduction = Number(
           payroll.totalLateDeduction ??
-            calculateTieredLateDeduction({
-              detailedAttendance: detailedAttendance || [],
-              lateCount: Number(payroll.lateCount || 0),
-              dailyRate: Number(payroll.dailyRate || 0),
-              employeeLatePenalty: Number(person.late_penalty || 0),
-              settings: payroll.settings || {},
-            }).totalLateDeduction ??
+            calculateTieredLateDeduction(
+              allLateItemsForPdf,
+              Number(payroll.dailyRate || 0),
+              Number(person.late_penalty || 0),
+              payroll.settings || settings || {},
+            ).totalLateDeduction ??
             0,
         );
         const totalDeductions =
@@ -2386,12 +2389,39 @@ export default function PayrollPage() {
       startDate && endDate
         ? `${startDate}_to_${endDate}`
         : (payrollPeriods[0]?.period || "");
-    await generateAllPayslipsPdf(pdfParamsList, currentPeriodStr);
-    Swal.fire(
-      "PDF generated",
-      `A combined PDF with all payslips for ${formatPeriod(currentPeriodStr) || "the active period"} has been downloaded.`,
-      "success",
-    );
+    try {
+      await generateAllPayslipsPdf(pdfParamsList, currentPeriodStr);
+      Swal.fire(
+        "PDF generated",
+        `A combined PDF with all payslips for ${formatPeriod(currentPeriodStr) || "the active period"} has been downloaded.`,
+        "success",
+      );
+    } catch (err) {
+      console.error("Failed to generate combined payslips PDF:", err);
+      const staleChunk =
+        Boolean(err?.isChunkLoadError) ||
+        (typeof isChunkLoadError === "function" && isChunkLoadError(err));
+      if (staleChunk) {
+        const res = await Swal.fire({
+          icon: "info",
+          title: "App Update Required",
+          text: "Your browser has cached files from an older deployment. Reload to clear the stale cache and download the PDF.",
+          showCancelButton: true,
+          confirmButtonText: "Reload & Update",
+          confirmButtonColor: "#237227",
+        });
+        if (res.isConfirmed) {
+          await clearAppCachesAndReload();
+        }
+      } else {
+        Swal.fire({
+          icon: "error",
+          title: "PDF Download Failed",
+          text: err?.message || "Unable to generate the combined payslips PDF. Please try again.",
+          confirmButtonColor: "#237227",
+        });
+      }
+    }
   };
 
   const handleExportPayslipExcel = () => {

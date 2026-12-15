@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import Swal from "sweetalert2";
 import {
   FiPrinter,
   FiCalendar,
@@ -11,7 +12,8 @@ import {
 } from "react-icons/fi";
 import Icon from "../../components/Icon";
 import { supabase } from "../../mysqlClient";
-import { generatePayslipPdf } from "./generatePayslipPdf";
+import { generatePayslipPdf, isChunkLoadError } from "./generatePayslipPdf";
+import { clearAppCachesAndReload } from "../../registerServiceWorker";
 import { hasHolidayPayEligibility } from "../../utils/holidayPayEligibility";
 import { calculateTieredLateDeduction } from "../Payroll";
 import { getSavedOtStatus, saveOtStatusLocal } from "../attendanceDetails";
@@ -338,26 +340,53 @@ export default function PayslipModal({
       0
     );
 
-    await generatePayslipPdf({
-      payroll,
-      person,
-      period,
-      holidayPayDetails,
-      totalHolidayPay,
-      absentCount,
-      lateDeduction,
-      lateMinutes: totalLateMinutes,
-      totalDeductions: computedDeductionsSum,
-      daysWorked,
-      standardPayAmount,
-      otPay,
-      otHours: totalOtHoursForPdf,
-      gross: grossPay,
-      cashAdvanceEntries,
-      cashAdvanceTotalInPeriod,
-      expensesEntries,
-      expensesTotalInPeriod,
-    });
+    try {
+      await generatePayslipPdf({
+        payroll,
+        person,
+        period,
+        holidayPayDetails,
+        totalHolidayPay,
+        absentCount,
+        lateDeduction,
+        lateMinutes: totalLateMinutes,
+        totalDeductions: computedDeductionsSum,
+        daysWorked,
+        standardPayAmount,
+        otPay,
+        otHours: totalOtHoursForPdf,
+        gross: grossPay,
+        cashAdvanceEntries,
+        cashAdvanceTotalInPeriod,
+        expensesEntries,
+        expensesTotalInPeriod,
+      });
+    } catch (err) {
+      console.error("Failed to download payslip PDF:", err);
+      const staleChunk =
+        Boolean(err?.isChunkLoadError) ||
+        (typeof isChunkLoadError === "function" && isChunkLoadError(err));
+      if (staleChunk) {
+        const res = await Swal.fire({
+          icon: "info",
+          title: "App Update Required",
+          text: "Your browser has cached files from an older deployment. Reload to clear the stale cache and download the PDF.",
+          showCancelButton: true,
+          confirmButtonText: "Reload & Update",
+          confirmButtonColor: "#237227",
+        });
+        if (res.isConfirmed) {
+          await clearAppCachesAndReload();
+        }
+      } else {
+        Swal.fire({
+          icon: "error",
+          title: "PDF Download Failed",
+          text: err?.message || "Unable to generate the payslip PDF. Please try again.",
+          confirmButtonColor: "#237227",
+        });
+      }
+    }
   };
 
   // Helper to display hours and minutes

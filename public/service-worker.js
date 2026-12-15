@@ -1,5 +1,11 @@
-const CACHE_NAME = 'mf-attendance-v7';
+const CACHE_NAME = 'mf-attendance-v8';
 const OFFLINE_URL = '/offline.html';
+
+function isHtmlResponse(res) {
+  if (!res || !res.headers) return false;
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  return contentType.includes('text/html');
+}
 
 const ASSETS_TO_CACHE = [
   '/',
@@ -88,6 +94,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   // 2. Cache-first for models, static JS/CSS bundles, images, wasm
+  // Guard against SPA HTML fallbacks poisoning JS/CSS/chunk caches after new deployments
   if (
     url.pathname.startsWith('/models') ||
     url.pathname.startsWith('/static') ||
@@ -101,17 +108,26 @@ self.addEventListener('fetch', (event) => {
     url.pathname.endsWith('.json')
   ) {
     event.respondWith(
-      caches.match(req).then((cacheRes) => {
-        if (cacheRes) return cacheRes;
-        return fetch(req)
-          .then((res) => {
-            if (!res || res.status !== 200) return res;
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
-            return res;
-          })
-          .catch(() => Response.error());
-      })
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cacheRes) => {
+          if (cacheRes && !isHtmlResponse(cacheRes)) {
+            return cacheRes;
+          }
+          if (cacheRes && isHtmlResponse(cacheRes)) {
+            cache.delete(req).catch(() => {});
+          }
+          return fetch(req)
+            .then((res) => {
+              if (!res || res.status !== 200 || res.type === 'opaque') return res;
+              // Never cache HTML responses under JS/CSS/asset URLs (e.g. stale chunk -> SPA fallback)
+              if (isHtmlResponse(res)) return res;
+              const copy = res.clone();
+              cache.put(req, copy).catch(() => {});
+              return res;
+            })
+            .catch(() => Response.error());
+        })
+      )
     );
     return;
   }

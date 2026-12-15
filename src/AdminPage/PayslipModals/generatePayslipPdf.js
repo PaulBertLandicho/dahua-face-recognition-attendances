@@ -442,10 +442,49 @@ function copyScale(pageHeight) {
   return Math.min(1, availableHalf / BASE_COPY_HEIGHT);
 }
 
+export function isChunkLoadError(err) {
+  if (!err) return false;
+  if (err.isChunkLoadError) return true;
+  const name = String(err.name || "");
+  const msg = String(err.message || err);
+  return (
+    name === "ChunkLoadError" ||
+    /Loading chunk [\w-]+ failed/i.test(msg) ||
+    /Failed to fetch dynamically imported module/i.test(msg) ||
+    /Unexpected token\s*['"]?</i.test(msg) ||
+    /Importing a module script failed/i.test(msg)
+  );
+}
+
+async function loadJsPdf() {
+  try {
+    const mod = await import("jspdf");
+    const JsPdfCtor = mod?.jsPDF || mod?.default;
+    if (!JsPdfCtor) {
+      throw new Error("jsPDF constructor unavailable after loading module.");
+    }
+    return JsPdfCtor;
+  } catch (err) {
+    if (isChunkLoadError(err) && err && typeof err === "object") {
+      err.isChunkLoadError = true;
+    }
+    throw err;
+  }
+}
+
+function sanitizePdfFilenamePart(name, fallback = "employee") {
+  const cleaned = String(name || "")
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || fallback;
+}
+
 // Generate a single-person payslip PDF (used by PayslipModal)
 export async function generatePayslipPdf(params) {
   if (!params || !params.payroll || !params.person) return;
-  const { jsPDF } = await import("jspdf");
+  const jsPDF = await loadJsPdf();
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const logo = await loadPayslipLogo();
   const drawParams = { ...params, logo };
@@ -459,13 +498,14 @@ export async function generatePayslipPdf(params) {
   // Bottom copy (duplicate)
   drawPayslipOnDoc(doc, drawParams, pageHeight / 2 + COPY_MARGIN_Y, scale);
 
-  doc.save(`${params.person.name}_payslip.pdf`);
+  const safeName = sanitizePdfFilenamePart(params.person.name, "employee");
+  doc.save(`${safeName}_payslip.pdf`);
 }
 
 // Generate a single PDF containing payslips for many records (used by PayrollPage)
 export async function generateAllPayslipsPdf(list = [], periodSlug = "") {
   if (!Array.isArray(list) || list.length === 0) return;
-  const { jsPDF } = await import("jspdf");
+  const jsPDF = await loadJsPdf();
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const logo = await loadPayslipLogo();
 

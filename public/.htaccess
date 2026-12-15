@@ -108,11 +108,16 @@ Options -MultiViews
 
   RewriteRule ^index\.html$ - [L]
 
-  # Exclude API, health, HLS, and backend routes from SPA index.html rewrite
+  # Exclude API, health, HLS, backend, and static asset routes from SPA index.html rewrite
+  # Missing hashed JS/CSS chunks must return 404 (never 200 text/html) so service workers cannot poison chunk caches
   RewriteCond %{REQUEST_URI} !^/api [NC]
   RewriteCond %{REQUEST_URI} !^/health [NC]
   RewriteCond %{REQUEST_URI} !^/hls [NC]
   RewriteCond %{REQUEST_URI} !^/backend [NC]
+  RewriteCond %{REQUEST_URI} !^/static/ [NC]
+  RewriteCond %{REQUEST_URI} !^/models/ [NC]
+  RewriteCond %{REQUEST_URI} !^/image/ [NC]
+  RewriteCond %{REQUEST_URI} !\.(js|css|map|wasm|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot)$ [NC]
 
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d

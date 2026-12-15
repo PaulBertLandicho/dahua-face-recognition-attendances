@@ -6429,6 +6429,14 @@ app.use((req, res) => {
   if (req.path === "/api" || req.path.startsWith("/api/") || req.path === "/health" || req.path.startsWith("/health/")) {
     return res.status(404).json({ error: { message: `Endpoint not found: ${req.method} ${req.path}` } });
   }
+  if (
+    req.path.startsWith("/static/") ||
+    req.path.startsWith("/models/") ||
+    req.path.startsWith("/image/") ||
+    /\.(js|css|map|wasm|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot)$/i.test(req.path)
+  ) {
+    return res.status(404).type("text/plain").send("Static asset not found");
+  }
   const indexPath = path.join(staticDir, "index.html");
   if (!fs.existsSync(indexPath)) {
     return res.status(404).json({ error: { message: "Frontend static files are not present in backend directory." } });
