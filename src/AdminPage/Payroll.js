@@ -1,10 +1,4 @@
-import { getSavedOtStatus } from "./attendanceDetails";
-
-function isAttendanceOtApproved(a, personId) {
-  const dateStr = String(a?.attendance_work_date || a?.device_time || "").slice(0, 10);
-  const local = getSavedOtStatus(personId, dateStr);
-  if (local === "approved") return true;
-  if (local === "denied" || local === "pending") return false;
+function isAttendanceOtApproved(a) {
   return String(a?.ot_status || "").toLowerCase() === "approved";
 }
 

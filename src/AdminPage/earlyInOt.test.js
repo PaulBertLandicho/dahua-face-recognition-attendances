@@ -150,4 +150,27 @@ describe("Early-in window (3:00 AM - 7:00 AM) and early-in OT rules", () => {
     const payroll = calculatePayroll(attendance, [person], utilityDeptRates, globalSettings);
     expect(payroll[0].otHours).toBe(0.52);
   });
+
+  test("stale localStorage OT approval never overrides pending database ot_status", () => {
+    localStorage.setItem(
+      "dahua_ot_approvals_v2",
+      JSON.stringify({ "9|2026-12-01": "approved" })
+    );
+    const person = { id: "9", name: "Richard", department: "II-TECHNICAL PERSONNEL", daily_rate: 600 };
+    const attendance = [
+      { id: 4118215, person_id: "9", department: "II-TECHNICAL PERSONNEL", event: "time-in", device_time: "2026-12-01 07:00:00", attendance_work_date: "2026-12-01", ot_status: "pending" },
+      { id: 4118233, person_id: "9", department: "II-TECHNICAL PERSONNEL", event: "time-out", device_time: "2026-12-01 18:00:00", attendance_work_date: "2026-12-01", ot_status: "pending" },
+    ];
+
+    const details = getDetailedAttendance(attendance, "9", globalSettings, utilityDeptRates, person);
+    expect(details).toHaveLength(1);
+    expect(details[0].otHours).toBe(2);
+    expect(details[0].otApprovalStatus).toBe("pending");
+
+    const payroll = calculatePayroll(attendance, [person], utilityDeptRates, globalSettings);
+    expect(payroll[0].otHours).toBe(0);
+    expect(payroll[0].otPay).toBe(0);
+
+    localStorage.removeItem("dahua_ot_approvals_v2");
+  });
 });

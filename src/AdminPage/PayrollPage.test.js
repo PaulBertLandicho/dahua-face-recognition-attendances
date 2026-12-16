@@ -6,6 +6,7 @@ import {
   fetchPayrollPeriodData,
   syncPayrollPeriodRows,
 } from "../utils/payrollApi";
+import { saveActiveCutoffPeriod } from "../utils/cutoffPeriod";
 
 jest.mock("react-router-dom", () => ({
   useNavigate: () => jest.fn(),
@@ -44,6 +45,7 @@ jest.mock("../mysqlClient", () => ({
 describe("PayrollPage cutoff-scoped lazy loading", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
     supabase.from.mockImplementation((table) => {
       throw new Error(`Unexpected direct supabase.from("${table}") bulk query on mount`);
     });
@@ -193,5 +195,39 @@ describe("PayrollPage cutoff-scoped lazy loading", () => {
       ).toBeInTheDocument();
     });
     expect(fetchPayrollPeriodData).toHaveBeenCalledTimes(2);
+  });
+
+  test("restores the last applied custom cutoff period on mount instead of resetting to 1-15 / 16-end", async () => {
+    saveActiveCutoffPeriod("2026-11-27", "2026-12-11");
+
+    fetchPayrollPeriodData.mockResolvedValue({
+      period: {
+        startDate: "2026-11-27",
+        endDate: "2026-12-11",
+        key: "2026-11-27_to_2026-12-11",
+      },
+      attendance: [],
+      payrollPeriods: [],
+      expenses: [],
+      meta: {
+        persons: [],
+        departmentRates: [],
+        settings: { morning_start: "08:00", afternoon_end: "17:00" },
+        holidays: [],
+      },
+    });
+    syncPayrollPeriodRows.mockResolvedValue({ payrollPeriods: [], synced: 0 });
+
+    render(<PayrollPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Active Period:\s*November 27, 2026 to December 11, 2026/i)
+      ).toBeInTheDocument();
+    });
+    expect(fetchPayrollPeriodData).toHaveBeenCalledWith(
+      { startDate: "2026-11-27", endDate: "2026-12-11", includeMeta: true },
+      expect.objectContaining({ signal: expect.anything() })
+    );
   });
 });

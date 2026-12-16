@@ -2,27 +2,16 @@
 // Returns [{ date, morningIn, morningOut, afternoonIn, afternoonOut, lateCount, lateDetails }]
 const OT_APPROVAL_STORAGE_KEY = "dahua_ot_approvals_v2";
 
-export function getSavedOtStatus(personId, dateStr) {
-  if (!personId || !dateStr || typeof localStorage === "undefined") return null;
-  try {
-    const raw = localStorage.getItem(OT_APPROVAL_STORAGE_KEY);
-    if (!raw) return null;
-    const map = JSON.parse(raw);
-    const key = `${String(personId)}|${String(dateStr).slice(0, 10)}`;
-    return map[key] || null;
-  } catch (e) {
-    return null;
-  }
+export function getSavedOtStatus() {
+  // OT approval status is stored strictly in the database (attendance.ot_status)
+  // so stale browser localStorage can never override pending/denied OT rows.
+  return null;
 }
 
-export function saveOtStatusLocal(personId, dateStr, status) {
-  if (!personId || !dateStr || typeof localStorage === "undefined") return;
+export function saveOtStatusLocal() {
+  if (typeof localStorage === "undefined") return;
   try {
-    const raw = localStorage.getItem(OT_APPROVAL_STORAGE_KEY);
-    const map = raw ? JSON.parse(raw) : {};
-    const key = `${String(personId)}|${String(dateStr).slice(0, 10)}`;
-    map[key] = status;
-    localStorage.setItem(OT_APPROVAL_STORAGE_KEY, JSON.stringify(map));
+    localStorage.removeItem(OT_APPROVAL_STORAGE_KEY);
   } catch (e) {}
 }
 
@@ -280,11 +269,7 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
     }
 
     const recordIds = recs.map((r) => r.id).filter(Boolean);
-    const localSavedStatus = getSavedOtStatus(personId, date);
     let otApprovalStatus = "pending";
-    if (localSavedStatus === "approved" || localSavedStatus === "denied" || localSavedStatus === "pending") {
-      otApprovalStatus = localSavedStatus;
-    } else
     if (recs.some((r) => String(r.ot_status || "").toLowerCase() === "approved")) {
       otApprovalStatus = "approved";
     } else if (recs.some((r) => String(r.ot_status || "").toLowerCase() === "denied")) {

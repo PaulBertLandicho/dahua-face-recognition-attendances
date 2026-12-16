@@ -3,11 +3,15 @@ import { useNavigate } from "react-router-dom";
 import Swal from "sweetalert2";
 import { calculatePayroll, calculateTieredLateDeduction } from "./Payroll";
 import PayslipModal from "./PayslipModals/PayslipModal";
-import { getDetailedAttendance, saveOtStatusLocal } from "./attendanceDetails";
+import { getDetailedAttendance } from "./attendanceDetails";
 import { generateAllPayslipsPdf, isChunkLoadError } from "./PayslipModals/generatePayslipPdf";
 import { clearAppCachesAndReload } from "../registerServiceWorker";
 import { hasHolidayPayEligibility } from "../utils/holidayPayEligibility";
 import { getPhHolidaysForRange, normalizeHolidayDate } from "../utils/phHolidays";
+import {
+  saveActiveCutoffPeriod,
+  getSavedActiveCutoffPeriod,
+} from "../utils/cutoffPeriod";
 import * as XLSX from "xlsx";
 import {
   FiSearch,
@@ -390,6 +394,10 @@ export default function PayrollPage() {
           // Attendance for this person inside the selected period
           const personAttendance = (attData || []).filter((a) => {
             if (String(a.person_id) !== String(person.id)) return false;
+            const workDate = formatYMD(a.attendance_work_date);
+            if (workDate) {
+              return workDate >= sDate && workDate <= eDate;
+            }
             const dt = new Date(a.device_time);
             return dt >= pStart && dt <= pEnd;
           });
@@ -861,8 +869,16 @@ export default function PayrollPage() {
     async function fetchInitialPeriod() {
       setIsInitialLoading(true);
       try {
+        const savedCutoff = getSavedActiveCutoffPeriod();
+        const initialParams = savedCutoff
+          ? {
+              startDate: savedCutoff.startDate,
+              endDate: savedCutoff.endDate,
+              includeMeta: true,
+            }
+          : { includeMeta: true };
         const res = await fetchPayrollPeriodData(
-          { includeMeta: true },
+          initialParams,
           { signal: controller.signal },
         );
         if (seq !== periodLoadSeqRef.current) return;
@@ -997,6 +1013,7 @@ export default function PayrollPage() {
 
     setStartDate(s);
     setEndDate(e);
+    saveActiveCutoffPeriod(s, e);
     triggerRecalculate(s, e);
   };
 
@@ -1024,6 +1041,7 @@ export default function PayrollPage() {
 
     setStartDate(s);
     setEndDate(e);
+    saveActiveCutoffPeriod(s, e);
     triggerRecalculate(s, e);
   };
 
@@ -1051,6 +1069,7 @@ export default function PayrollPage() {
 
     setStartDate(s);
     setEndDate(e);
+    saveActiveCutoffPeriod(s, e);
     triggerRecalculate(s, e);
   };
 
@@ -1088,6 +1107,7 @@ export default function PayrollPage() {
       );
       return;
     }
+    saveActiveCutoffPeriod(startDate, endDate);
     triggerRecalculate(startDate, endDate, { forceReload: true });
   };
 
@@ -1273,6 +1293,8 @@ export default function PayrollPage() {
           total_late_deduction: record.payroll.totalLateDeduction,
           total_deductions: record.payroll.totalDeductions,
           net: record.payroll.net,
+          waive_early_in: record.payroll.waive_early_in ? 1 : 0,
+          waive_overtime: record.payroll.waive_overtime ? 1 : 0,
           detailed_attendance: record.attendance ? JSON.stringify(record.attendance) : "[]",
           released: true,
           action: actionType,
@@ -1287,13 +1309,10 @@ export default function PayrollPage() {
           .maybeSingle();
 
         if (existingHist) {
+          const { id: _unusedHistId, ...updateSnapshot } = historyPayload;
           await supabase
             .from("payroll_released_history")
-            .update({
-              action: actionType,
-              released_by: releasedBy,
-              released_at: nowIso,
-            })
+            .update(updateSnapshot)
             .eq("payroll_period_id", targetId);
         } else {
           await supabase
@@ -1466,6 +1485,8 @@ export default function PayrollPage() {
             total_late_deduction: record.payroll.totalLateDeduction,
             total_deductions: record.payroll.totalDeductions,
             net: record.payroll.net,
+            waive_early_in: record.payroll.waive_early_in ? 1 : 0,
+            waive_overtime: record.payroll.waive_overtime ? 1 : 0,
             detailed_attendance: record.attendance ? JSON.stringify(record.attendance) : "[]",
             released: true,
             action: "Period Released",
@@ -1480,13 +1501,10 @@ export default function PayrollPage() {
             .maybeSingle();
 
           if (existingHist) {
+            const { id: _unusedHistId, ...updateSnapshot } = historyPayload;
             await supabase
               .from("payroll_released_history")
-              .update({
-                action: "Period Released",
-                released_by: releasedBy,
-                released_at: nowIso,
-              })
+              .update(updateSnapshot)
               .eq("payroll_period_id", targetId);
           } else {
             await supabase
@@ -1756,9 +1774,6 @@ export default function PayrollPage() {
 
 
   const handleOtApprovalChange = async ({ date, status, recordIds, personId }) => {
-    if (personId && date) {
-      saveOtStatusLocal(personId, date, status);
-    }
     const idSet = new Set((recordIds || []).map((id) => String(id)));
     const matchRow = (row) => {
       if (idSet.size > 0 && idSet.has(String(row.id))) return true;
@@ -1839,6 +1854,8 @@ export default function PayrollPage() {
               updatedEntry.attendance,
               updatedEntry.person.id,
               rawSettings,
+              rawDeptRates,
+              updatedEntry.person,
             );
             setSelected((prev) =>
               prev && String(prev.person?.id) === String(personId)

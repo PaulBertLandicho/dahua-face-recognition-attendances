@@ -6093,6 +6093,7 @@ app.get("/api/payroll/released-history/:id", requireAdmin, async (req, res) => {
 
     // Fetch ONLY cutoff-scoped attendance (±14 days for holiday pay eligibility), WITHOUT photo
     let attendanceRows = [];
+    let periodAttendanceRows = [];
     const periodStr = String(record.period || "");
     if (periodStr.includes("_to_")) {
       const [startStr, endStr] = periodStr.split("_to_");
@@ -6107,6 +6108,26 @@ app.get("/api/payroll/released-history/:id", requireAdmin, async (req, res) => {
           [record.person_id, fromDt, toDt]
         );
         attendanceRows = aRows || [];
+        periodAttendanceRows = attendanceRows.filter((row) => {
+          let workDate = "";
+          if (row.attendance_work_date) {
+            workDate =
+              row.attendance_work_date instanceof Date
+                ? `${row.attendance_work_date.getFullYear()}-${String(row.attendance_work_date.getMonth() + 1).padStart(2, "0")}-${String(row.attendance_work_date.getDate()).padStart(2, "0")}`
+                : String(row.attendance_work_date).slice(0, 10);
+          } else if (row.device_time) {
+            const rawDt = String(row.device_time).trim();
+            const dt = new Date(rawDt.includes("T") ? rawDt : rawDt.replace(" ", "T"));
+            if (!Number.isNaN(dt.getTime())) {
+              const adj = new Date(dt.getTime());
+              if (adj.getHours() < 3) adj.setDate(adj.getDate() - 1);
+              workDate = `${adj.getFullYear()}-${String(adj.getMonth() + 1).padStart(2, "0")}-${String(adj.getDate()).padStart(2, "0")}`;
+            } else {
+              workDate = rawDt.slice(0, 10);
+            }
+          }
+          return Boolean(workDate && workDate >= startStr && workDate <= endStr);
+        });
       }
     }
 
@@ -6122,6 +6143,7 @@ app.get("/api/payroll/released-history/:id", requireAdmin, async (req, res) => {
       settings: settingsRows?.[0] || {},
       departmentRates: deptRateRows || [],
       attendance: attendanceRows,
+      periodAttendance: periodAttendanceRows,
     });
   } catch (err) {
     console.error("[GET /api/payroll/released-history/:id] Error:", err.message);

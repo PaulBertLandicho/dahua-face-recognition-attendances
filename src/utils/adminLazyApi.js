@@ -9,6 +9,7 @@ import {
   notifyAuthExpired,
 } from "./authSession";
 import { supabase } from "../mysqlClient";
+import { filterAttendanceToPeriod } from "./cutoffPeriod";
 
 function buildQueryString(params = {}) {
   const sp = new URLSearchParams();
@@ -296,12 +297,14 @@ export async function fetchReleasedHistoryDetail(historyId, fallbackRow = null, 
       }
     }
     const { data: attData } = await attQuery.order("device_time", { ascending: true });
+    const allAtt = Array.isArray(attData) ? attData : [];
     return {
       record,
       person: personRes?.data || { id: record.person_id, name: record.person_name, department: record.department },
       settings: settingsRes?.data || {},
       departmentRates: deptRes?.data || [],
-      attendance: Array.isArray(attData) ? attData : [],
+      attendance: allAtt,
+      periodAttendance: filterAttendanceToPeriod(allAtt, record.period),
     };
   }
 }

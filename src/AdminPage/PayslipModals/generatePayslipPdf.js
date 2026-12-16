@@ -140,6 +140,8 @@ export function drawPayslipOnDoc(
     standardPayAmount = null,
     otPay = null,
     gross = null,
+    totalDeductions: totalDeductionsOverride = null,
+    net: netOverride = null,
     cashAdvanceTotalInPeriod = 0,
     expensesTotalInPeriod = 0,
     logo = null,
@@ -250,8 +252,17 @@ export function drawPayslipOnDoc(
   const otherDeductions = round2(
     expensesTotalInPeriod || payroll.expenses || payroll.totalExpenses || 0,
   );
-  const totalDeductions = round2(sss + philhealth + pagibig + cashAdvance + lateDed + otherDeductions);
-  const netPay = Math.max(0, round2(grossPay - totalDeductions));
+  const computedTotalDeductions = round2(
+    sss + philhealth + pagibig + cashAdvance + lateDed + otherDeductions,
+  );
+  const totalDeductions =
+    totalDeductionsOverride != null && Number.isFinite(Number(totalDeductionsOverride))
+      ? round2(totalDeductionsOverride)
+      : computedTotalDeductions;
+  const netPay =
+    netOverride != null && Number.isFinite(Number(netOverride))
+      ? Math.max(0, round2(netOverride))
+      : Math.max(0, round2(grossPay - totalDeductions));
 
   // ---------- Header ----------
   setFont("times", "bold", 15);

@@ -15,8 +15,8 @@ import { supabase } from "../../mysqlClient";
 import { generatePayslipPdf, isChunkLoadError } from "./generatePayslipPdf";
 import { clearAppCachesAndReload } from "../../registerServiceWorker";
 import { hasHolidayPayEligibility } from "../../utils/holidayPayEligibility";
+import { parseCutoffPeriod, filterAttendanceToPeriod } from "../../utils/cutoffPeriod";
 import { calculateTieredLateDeduction } from "../Payroll";
-import { getSavedOtStatus, saveOtStatusLocal } from "../attendanceDetails";
 
 // detailedAttendance: [{ date, morningIn, morningOut, afternoonIn, afternoonOut, lateCount, lateDetails: [{session, time, status}]}]
 export default function PayslipModal({
@@ -71,53 +71,37 @@ export default function PayslipModal({
     if (dStr && otApprovalOverrides[dStr]) {
       return otApprovalOverrides[dStr];
     }
-    if (dStr && otApprovalOverrides[dStr]) {
-      return otApprovalOverrides[dStr];
-    }
-    if (person?.id && dStr) {
-      const saved = getSavedOtStatus(person.id, dStr);
-      if (saved === "approved" || saved === "denied" || saved === "pending") {
-        return saved;
-      }
-    }
     return rec?.otApprovalStatus || "pending";
   };
-
 
   const handleOtApproval = async (rec, newStatus) => {
     if (!rec || !rec.date || released) return;
     const dStr = String(rec.date).slice(0, 10);
-    if (person?.id && dStr) {
-      saveOtStatusLocal(person.id, dStr, newStatus);
-    }
-    setOtApprovalOverrides((prev) => ({ ...prev, [dStr]: newStatus }));
+    const prevStatus = getRowOtStatus(rec);
     const ids = Array.isArray(rec.recordIds) ? rec.recordIds.filter(Boolean) : [];
-    if (typeof onOtApprovalChange === "function") {
-      onOtApprovalChange({
-        personId: person?.id,
-        date: dStr,
-        recordIds: ids,
-        status: newStatus,
-      });
-    }
+
+    setOtApprovalOverrides((prev) => ({ ...prev, [dStr]: newStatus }));
     setUpdatingOtDate(dStr);
     try {
-      const ids = Array.isArray(rec.recordIds) ? rec.recordIds.filter(Boolean) : [];
+      let updateRes;
       if (ids.length > 0) {
-        await supabase
+        updateRes = await supabase
           .from("attendance")
           .update({ ot_status: newStatus })
           .in("id", ids);
       } else if (person?.id && dStr) {
-        await supabase
+        updateRes = await supabase
           .from("attendance")
           .update({ ot_status: newStatus })
           .eq("person_id", person.id)
           .eq("attendance_work_date", dStr);
       }
+      if (updateRes && updateRes.error) {
+        throw updateRes.error;
+      }
       if (typeof onOtApprovalChange === "function") {
         onOtApprovalChange({
-          personId: person.id,
+          personId: person?.id,
           date: dStr,
           recordIds: ids,
           status: newStatus,
@@ -125,6 +109,12 @@ export default function PayslipModal({
       }
     } catch (err) {
       console.error("Failed to update OT approval status:", err);
+      setOtApprovalOverrides((prev) => ({ ...prev, [dStr]: prevStatus }));
+      Swal.fire(
+        "OT Status Update Failed",
+        err?.message || "Could not save OT approval status to the database. Please try again.",
+        "error",
+      );
     } finally {
       setUpdatingOtDate(null);
     }
@@ -169,13 +159,17 @@ export default function PayslipModal({
     async function getHolidays() {
       try {
         if (!person || !period) return;
-        const [start, end] = period.split("_to_");
+        const bounds = parseCutoffPeriod(period);
+        if (!bounds) {
+          setHolidayDetails([]);
+          return;
+        }
         // Fetch holidays within the period, then match global (department is null/empty) or person's department
         const { data: holidays, error } = await supabase
           .from("holidays")
           .select("*")
-          .gte("date", start)
-          .lte("date", end);
+          .gte("date", bounds.startStr)
+          .lte("date", bounds.endStr);
         if (error) throw error;
         const personDept = String(person.department || "").toLowerCase().trim();
         const filtered = (holidays || []).filter((h) => {
@@ -215,17 +209,15 @@ export default function PayslipModal({
           .eq("person_id", person.id)
           .eq("archived", 0);
 
-        if (typeof period === "string" && period.includes("_to_")) {
-          const [startStr, endStr] = period.split("_to_");
-          if (/^\d{4}-\d{2}-\d{2}$/.test(startStr) && /^\d{4}-\d{2}-\d{2}$/.test(endStr)) {
-            const shiftYmd = (ymd, days) => {
-              const [y, m, d] = ymd.split("-").map(Number);
-              return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
-            };
-            query = query
-              .gte("device_time", `${shiftYmd(startStr, -14)} 00:00:00`)
-              .lte("device_time", `${shiftYmd(endStr, 14)} 23:59:59`);
-          }
+        const bounds = parseCutoffPeriod(period);
+        if (bounds) {
+          const shiftYmd = (ymd, days) => {
+            const [y, m, d] = ymd.split("-").map(Number);
+            return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+          };
+          query = query
+            .gte("device_time", `${shiftYmd(bounds.startStr, -14)} 00:00:00`)
+            .lte("device_time", `${shiftYmd(bounds.endStr, 14)} 23:59:59`);
         }
 
         const { data, error } = await query.order("device_time", { ascending: true });
@@ -250,13 +242,17 @@ export default function PayslipModal({
       }
 
       try {
-        const [start, end] = period.split("_to_");
+        const bounds = parseCutoffPeriod(period);
+        if (!bounds) {
+          if (mounted) setCashAdvanceTotalInPeriod(0);
+          return;
+        }
         const { data, error } = await supabase
           .from("cash_advances")
           .select("id, amount, created_at, note")
           .eq("person_id", person.id)
-          .gte("created_at", start)
-          .lte("created_at", end)
+          .gte("created_at", `${bounds.startStr} 00:00:00`)
+          .lte("created_at", `${bounds.endStr} 23:59:59`)
           .order("created_at", { ascending: true });
         if (error) throw error;
         const entries = data || [];
@@ -287,7 +283,9 @@ export default function PayslipModal({
     }
 
     try {
-      const [start, end] = period.split("_to_");
+      const bounds = parseCutoffPeriod(period);
+      const start = bounds?.startStr || "";
+      const end = bounds?.endStr || "";
       const { data, error } = await supabase
         .from("expenses")
         .select("id, person_id, period, item_name, amount, expense_date, note, created_at")
@@ -317,12 +315,11 @@ export default function PayslipModal({
   }, [person, period]);
 
   const handlePdf = async () => {
-    const grossPay =
-      Math.round((standardPayAmount + otPay + totalHolidayPay) * 100) / 100;
-    // compute total OT hours for the period to include in PDF (decimal hours)
+    const grossPay = adjustedGrossPay;
+    // compute total OT hours strictly within the selected cutoff period for PDF
     let totalOtMinutesForPdf = 0;
     try {
-      (detailedAttendance || []).forEach((rec) => {
+      (scopedDetailedAttendance || []).forEach((rec) => {
         try {
           if (getRowOtStatus(rec) !== "approved") return;
           const { otMinutes } = computeRowOt(rec);
@@ -350,7 +347,8 @@ export default function PayslipModal({
         absentCount,
         lateDeduction,
         lateMinutes: totalLateMinutes,
-        totalDeductions: computedDeductionsSum,
+        totalDeductions,
+        net: adjustedNetPay,
         daysWorked,
         standardPayAmount,
         otPay,
@@ -451,7 +449,10 @@ export default function PayslipModal({
   // Format an ISO date (yyyy-mm-dd) into 'April 15, 2026 (Thursday)'
   const formatDateWithWeekday = (isoDateStr) => {
     try {
-      const d = new Date(isoDateStr);
+      const normalized = /^\d{4}-\d{2}-\d{2}$/.test(String(isoDateStr || "").trim())
+        ? `${String(isoDateStr).trim()}T00:00:00`
+        : isoDateStr;
+      const d = new Date(normalized);
       if (Number.isNaN(d.getTime())) return isoDateStr;
       const dateLabel = d.toLocaleDateString("en-US", {
         month: "long",
@@ -558,6 +559,12 @@ export default function PayslipModal({
   const schedOnTimeUntilMin = onTimeUntil ? parseTimeToMinutes(onTimeUntil) : (isUtilityPerson ? 480 : null);
   const schedAfternoonEndMin = parseTimeToMinutes(afternoonEnd) || 1020;
   const schedAfternoonGrace = afternoonGrace;
+  const isEarlyInWaived = Boolean(payroll?.isEarlyInWaived || payroll?.waive_early_in);
+  const isOvertimeWaived = Boolean(payroll?.isOvertimeWaived || payroll?.waive_overtime);
+
+  // Strictly scope detailed attendance records to the selected payroll cutoff period
+  const periodBounds = parseCutoffPeriod(period);
+  const scopedDetailedAttendance = filterAttendanceToPeriod(detailedAttendance || [], period);
 
   // Single unified helper: computes row overtime and manage button eligibility
   // Rules:
@@ -585,7 +592,9 @@ export default function PayslipModal({
         const mins = effectiveAfternoonOutMin - schedAfternoonEndMin;
         // Overtime applies starting at 5:31 PM (17:31) and past grace
         if (effectiveAfternoonOutMin >= 17 * 60 + 31 && mins > schedAfternoonGrace) {
-          otMinutes += mins;
+          if (!isOvertimeWaived) {
+            otMinutes += mins;
+          }
         }
       } else if (effectiveAfternoonOutMin < schedAfternoonEndMin) {
         isEarlyOutForRow = true;
@@ -602,15 +611,19 @@ export default function PayslipModal({
         } else if (morningInMin < schedMorningStartMin - 30) {
           // Punch before 6:30 AM (outside normal arrival buffer)
           const earlyMins = schedMorningStartMin - morningInMin;
-          otMinutes += earlyMins;
-          earlyInHoursForRow = earlyMins / 60;
+          if (!isEarlyInWaived && !isOvertimeWaived) {
+            otMinutes += earlyMins;
+            earlyInHoursForRow = earlyMins / 60;
+          }
         }
       } else {
         // Standard global: 03:00 AM - 07:00 AM before 08:00 AM
         if (morningInMin <= 7 * 60 && morningInMin < schedMorningStartMin) {
           const earlyMins = schedMorningStartMin - morningInMin;
-          otMinutes += earlyMins;
-          earlyInHoursForRow = earlyMins / 60;
+          if (!isEarlyInWaived && !isOvertimeWaived) {
+            otMinutes += earlyMins;
+            earlyInHoursForRow = earlyMins / 60;
+          }
           canManageOtForRow = true;
         }
       }
@@ -649,28 +662,12 @@ export default function PayslipModal({
     return now < target;
   }
 
-  // Calculate absent days in the 15-day period
-  // Get the period start and end from the period string (e.g. 2024-03-01_to_2024-03-15)
+  // Calculate absent days strictly within the selected payroll cutoff period
   let absentDates = [];
-  if (period) {
+  if (periodBounds) {
     const todayStr = safeFormatYMD(new Date());
-    let startDate = null;
-    let endDate = null;
-
-    if (typeof period === "string" && period.includes("_to_")) {
-      const [start, end] = period.split("_to_");
-      startDate = new Date(start);
-      endDate = new Date(end);
-    } else if (typeof period === "string") {
-      const matches = Array.from(period.matchAll(/(\d{4}[-/]\d{2}[-/]\d{2})/g)).map((m) => m[1]);
-      if (matches.length >= 2) {
-        startDate = new Date(matches[0]);
-        endDate = new Date(matches[1]);
-      } else if (matches.length === 1) {
-        startDate = new Date(matches[0]);
-        endDate = new Date(matches[0]);
-      }
-    }
+    const startDate = periodBounds.startDate;
+    const endDate = periodBounds.endDate;
 
     if (startDate && endDate && !isNaN(startDate.getTime()) && !isNaN(endDate.getTime())) {
       // Build a set of holiday ISO dates for this period (if any)
@@ -699,9 +696,9 @@ export default function PayslipModal({
         allDates.push(dateStr);
       }
 
-      // Build a lookup by date for detailed attendance
+      // Build a lookup by date for cutoff-scoped detailed attendance
       const attendanceByDate = {};
-      (detailedAttendance || []).forEach((a) => {
+      (scopedDetailedAttendance || []).forEach((a) => {
         const dt = safeFormatYMD(a?.date || a?.device_time);
         if (dt) {
           attendanceByDate[dt] = a;
@@ -790,32 +787,19 @@ export default function PayslipModal({
   }
   const absentCount = absentDates.length;
 
-  // Organize and list all dates of the Payroll Cutoff Period in sequential order (e.g. 2026-09-14, 2026-09-15)
+  // Organize and list all dates of the selected Payroll Cutoff Period in sequential order
   const organizedAttendance = (() => {
     const mapByDate = {};
-    (detailedAttendance || []).forEach((item) => {
+    (scopedDetailedAttendance || []).forEach((item) => {
       const dStr = safeFormatYMD(item?.date || item?.device_time);
       if (dStr) {
         mapByDate[dStr] = item;
       }
     });
 
-    if (typeof period === "string") {
-      let startDateVal = null;
-      let endDateVal = null;
-      if (period.includes("_to_")) {
-        const [start, end] = period.split("_to_");
-        startDateVal = new Date(start);
-        endDateVal = new Date(end);
-      } else {
-        const matches = Array.from(
-          period.matchAll(/(\d{4}[-/]\d{2}[-/]\d{2})/g),
-        ).map((m) => m[1]);
-        if (matches.length >= 2) {
-          startDateVal = new Date(matches[0]);
-          endDateVal = new Date(matches[1]);
-        }
-      }
+    if (periodBounds) {
+      const startDateVal = periodBounds.startDate;
+      const endDateVal = periodBounds.endDate;
 
       if (
         startDateVal &&
@@ -863,7 +847,7 @@ export default function PayslipModal({
       }
     }
 
-    return [...(detailedAttendance || [])].sort((a, b) =>
+    return [...(scopedDetailedAttendance || [])].sort((a, b) =>
       String(a.date || "").localeCompare(String(b.date || "")),
     );
   })();
@@ -880,7 +864,7 @@ export default function PayslipModal({
         if (
           !hDate ||
           !hasHolidayPayEligibility(
-            detailedAttendance || [],
+            scopedDetailedAttendance || [],
             hDate,
             internalAllAttendance,
             holidayDetails,
@@ -920,9 +904,9 @@ export default function PayslipModal({
   if (payrollDaysPresent != null) {
     daysWorked = Number(payrollDaysPresent) || 0;
     daysWorkedDisplay = `${daysWorked} day(s)`;
-  } else if (detailedAttendance.length) {
+  } else if (scopedDetailedAttendance.length) {
     let totalAttendedDays = 0;
-    detailedAttendance.forEach((rec) => {
+    scopedDetailedAttendance.forEach((rec) => {
       const hasMorning = Boolean(
         (rec.morningIn && rec.morningIn !== "-" && rec.morningIn !== "Not time-in") ||
         (rec.morningOut && rec.morningOut !== "-")
@@ -948,14 +932,16 @@ export default function PayslipModal({
   const standardPayAmount =
     Math.round(daysWorked * (payroll.dailyRate ?? 0) * 100) / 100;
 
-  // Overtime calculation: includes 1.25x OT rate & Night Shift Differential (past 10:00 PM) when enabled
-  const baseHourlyRate = Math.round(((payroll.dailyRate ?? 0) / 8) * 100) / 100;
+  // Overtime calculation strictly scoped to the selected payroll cutoff period
+  const baseHourlyRate = Number(
+    payroll.otHourlyRate || Number(payroll.dailyRate ?? person.daily_rate ?? 0) / 8
+  );
   const hasNsdEnabled = person.night_shift_diff !== 0;
   let dynamicOtMinutes = 0;
   let dynamicNsdMinutes = 0;
 
-  if (detailedAttendance && detailedAttendance.length) {
-    detailedAttendance.forEach((rec) => {
+  if (scopedDetailedAttendance && scopedDetailedAttendance.length) {
+    scopedDetailedAttendance.forEach((rec) => {
       if (getRowOtStatus(rec) !== "approved") return;
       const { otMinutes } = computeRowOt(rec);
       dynamicOtMinutes += otMinutes;
@@ -974,13 +960,13 @@ export default function PayslipModal({
   }
 
   const manualNsd = Number(person.night_shift_diff || 0);
-  const otHours = detailedAttendance && detailedAttendance.length
+  const otHours = scopedDetailedAttendance && scopedDetailedAttendance.length
     ? dynamicOtMinutes / 60
     : Number(payroll.otHours ?? 0);
   const nsdHours =
     manualNsd > 0 && dynamicNsdMinutes === 0
       ? manualNsd
-      : detailedAttendance && detailedAttendance.length
+      : scopedDetailedAttendance && scopedDetailedAttendance.length
       ? Math.max(dynamicNsdMinutes / 60, manualNsd)
       : Number(payroll.nsdHours ?? manualNsd ?? 0);
 
@@ -1012,16 +998,42 @@ export default function PayslipModal({
     lateDeduction + deductions.reduce((acc, d) => acc + d.value, 0) +
     Number(cashAdvanceTotalInPeriod || 0) +
     Number(expensesTotalInPeriod || 0);
-  const totalDeductions =
+  const liveTotalDeductions =
     Math.round(computedDeductionsSum * 100) / 100;
-  const adjustedGrossPay =
+  const liveGrossPay =
     Math.round((standardPayAmount + otPay + totalHolidayPay) * 100) / 100;
-  const adjustedNetPay =
-    Math.max(0, Math.round((adjustedGrossPay - totalDeductions) * 100) / 100);
+
+  // For finalized/released payslips, lock Gross, Total Deductions, and Net Pay to the
+  // stored release snapshot so historical payslips & PDFs never drift after profile/rule changes.
+  const hasLockedReleasedGross =
+    Boolean(released) && payroll.gross != null && Number.isFinite(Number(payroll.gross));
+  const rawStoredTotalDeductions = payroll.totalDeductions ?? payroll.total_deductions;
+  const hasLockedReleasedDeductions =
+    Boolean(released) &&
+    rawStoredTotalDeductions != null &&
+    Number.isFinite(Number(rawStoredTotalDeductions));
+  const hasLockedReleasedNet =
+    Boolean(released) && payroll.net != null && Number.isFinite(Number(payroll.net));
+
+  const totalDeductions = hasLockedReleasedDeductions
+    ? Math.round(Number(rawStoredTotalDeductions) * 100) / 100
+    : liveTotalDeductions;
+  const adjustedGrossPay = hasLockedReleasedGross
+    ? Math.round(Number(payroll.gross) * 100) / 100
+    : liveGrossPay;
+  const adjustedNetPay = hasLockedReleasedNet
+    ? Math.max(0, Math.round(Number(payroll.net) * 100) / 100)
+    : Math.max(0, Math.round((adjustedGrossPay - totalDeductions) * 100) / 100);
+  const releasedGrossAdjustment = hasLockedReleasedGross
+    ? Math.round((adjustedGrossPay - liveGrossPay) * 100) / 100
+    : 0;
+  const releasedDeductionAdjustment = hasLockedReleasedDeductions
+    ? Math.round((totalDeductions - liveTotalDeductions) * 100) / 100
+    : 0;
 
 
 
-  const allLateDetails = detailedAttendance
+  const allLateDetails = scopedDetailedAttendance
     .map((rec) =>
       rec.lateDetails
         ? rec.lateDetails.map((ld) => ({ date: rec.date, ...ld }))
@@ -1127,7 +1139,7 @@ export default function PayslipModal({
                   organizedAttendance.map((rec, i) => {
                     const trClass = i % 2 === 0 ? "bg-gray-50" : "bg-white";
 
-                    const recDayOfWeek = rec.date ? new Date(rec.date).getDay() : -1;
+                    const recDayOfWeek = rec.date ? new Date(`${rec.date}T00:00:00`).getDay() : -1;
                     const isWeekend = recDayOfWeek === 0 || recDayOfWeek === 6;
                     const isHolidayDate = holidayDetails.some(
                       (h) => safeFormatYMD(h.date || h.holiday_date) === rec.date,
@@ -1169,7 +1181,7 @@ export default function PayslipModal({
 
                     // Daily Salary and Late Deduction calculations
                     const baseDailyRate = Number(payroll.dailyRate ?? person.daily_rate ?? 0);
-                    const hourlyRateForDaily = Math.round((baseDailyRate / 8) * 100) / 100;
+                    const hourlyRateForDaily = Number(payroll.otHourlyRate || baseDailyRate / 8);
                     const hasMorningPunch = Boolean(
                       (rec.morningIn && rec.morningIn !== "-" && rec.morningIn !== "N/A" && rec.morningIn !== "Not time-in") ||
                       (rec.morningOut && rec.morningOut !== "-" && rec.morningOut !== "N/A")
@@ -1397,7 +1409,7 @@ export default function PayslipModal({
               </tbody>
               {organizedAttendance.length > 0 && (() => {
                 const baseDailyRate = Number(payroll.dailyRate ?? person.daily_rate ?? 0);
-                const hourlyRateForDaily = Math.round((baseDailyRate / 8) * 100) / 100;
+                const hourlyRateForDaily = Number(payroll.otHourlyRate || baseDailyRate / 8);
 
                 const totals = organizedAttendance.reduce(
                   (acc, rec) => {
@@ -1653,6 +1665,20 @@ export default function PayslipModal({
                   </td>
                 </tr>
               )}
+              {Math.abs(releasedGrossAdjustment) > 0.005 && (
+                <tr className="bg-amber-50/60 text-xs">
+                  <td colSpan="3" className="py-2 px-2 border-b border-gray-200 text-amber-800 font-medium">
+                    Released Snapshot Adjustment (locked earnings at release)
+                  </td>
+                  <td className="py-2 px-2 border-b border-gray-200 text-amber-800 font-semibold">
+                    {releasedGrossAdjustment >= 0 ? "+" : "-"}₱
+                    {Math.abs(releasedGrossAdjustment).toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </td>
+                </tr>
+              )}
               <tr className="bg-gray-100 font-semibold">
                 <td colSpan="3" className="py-2.5 px-2 border-b border-gray-200 text-gray-800">
                   Gross Pay
@@ -1793,6 +1819,20 @@ export default function PayslipModal({
                 </>
               )}
 
+              {Math.abs(releasedDeductionAdjustment) > 0.005 && (
+                <tr className="bg-amber-50/60 text-xs">
+                  <td className="py-2 px-2 border-b border-gray-200 text-amber-800 font-medium">
+                    Released Snapshot Adjustment (locked deductions at release)
+                  </td>
+                  <td className="py-2 px-2 border-b border-gray-200 text-amber-800 font-semibold">
+                    {releasedDeductionAdjustment >= 0 ? "+" : "-"}₱
+                    {Math.abs(releasedDeductionAdjustment).toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </td>
+                </tr>
+              )}
               <tr className="bg-gray-100 font-semibold">
                 <td className="py-2.5 px-2 border-b border-gray-200 text-gray-800">Total Deductions</td>
                 <td className="py-2.5 px-2 border-b border-gray-200 text-gray-800">₱{totalDeductions.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>

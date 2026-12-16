@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as XLSX from "xlsx";
 import Swal from "sweetalert2";
 import PayslipModal from "./PayslipModals/PayslipModal";
@@ -7,6 +7,11 @@ import {
   fetchReleasedHistoryPage,
   fetchReleasedHistoryDetail,
 } from "../utils/adminLazyApi";
+import {
+  parseCutoffPeriod,
+  filterAttendanceToPeriod,
+  getSavedActiveCutoffPeriod,
+} from "../utils/cutoffPeriod";
 
 import {
   FiDownload,
@@ -19,26 +24,19 @@ import {
 function formatPeriod(period) {
   if (!period) return "";
   try {
-    const s = String(period).replace(/_/g, " ");
-    const matches = Array.from(s.matchAll(/(\d{4}[-/]\d{2}[-/]\d{2})/g)).map(
-      (m) => m[1]
-    );
-    if (matches.length >= 2) {
-      const d1 = new Date(matches[0].replace(/\//g, "-"));
-      const d2 = new Date(matches[1].replace(/\//g, "-"));
-      if (!Number.isNaN(d1.getTime()) && !Number.isNaN(d2.getTime())) {
-        const f1 = d1.toLocaleDateString("en-US", {
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-        });
-        const f2 = d2.toLocaleDateString("en-US", {
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-        });
-        return `${f1} - ${f2}`;
-      }
+    const bounds = parseCutoffPeriod(period);
+    if (bounds) {
+      const f1 = bounds.startDate.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+      const f2 = bounds.endDate.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+      return `${f1} - ${f2}`;
     }
     return period;
   } catch (e) {
@@ -48,9 +46,13 @@ function formatPeriod(period) {
 
 function getPeriodDateVal(periodStr) {
   if (!periodStr) return 0;
+  const bounds = parseCutoffPeriod(periodStr);
+  if (bounds) {
+    return bounds.startDate.getTime();
+  }
   const match = String(periodStr).match(/(\d{4}[-/]\d{1,2}[-/]\d{1,2})/);
   if (match) {
-    const t = new Date(match[1].replace(/\//g, "-")).getTime();
+    const t = new Date(`${match[1].replace(/\//g, "-")}T00:00:00`).getTime();
     if (!isNaN(t)) return t;
   }
   return 0;
@@ -79,6 +81,7 @@ export default function ReleasedHistoryPayroll() {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
   const [periodFilter, setPeriodFilter] = useState("");
+  const hasAppliedSavedPeriodRef = useRef(false);
   const [sortKey, setSortKey] = useState("period");
   const [sortOrder, setSortOrder] = useState("desc");
   const [currentPage, setCurrentPage] = useState(1);
@@ -135,6 +138,13 @@ export default function ReleasedHistoryPayroll() {
             (a, b) => getPeriodDateVal(b) - getPeriodDateVal(a)
           );
           setPeriodOptions(sortedPeriods);
+          if (!hasAppliedSavedPeriodRef.current && !periodFilter) {
+            hasAppliedSavedPeriodRef.current = true;
+            const savedCutoff = getSavedActiveCutoffPeriod();
+            if (savedCutoff?.period && sortedPeriods.includes(savedCutoff.period)) {
+              setPeriodFilter(savedCutoff.period);
+            }
+          }
         }
       } catch (err) {
         if (err?.name === "AbortError") return;
@@ -176,6 +186,8 @@ export default function ReleasedHistoryPayroll() {
 
     try {
       const detail = await fetchReleasedHistoryDetail(payroll.id, payroll);
+      const record = detail.record ? { ...payroll, ...detail.record } : payroll;
+      const activePeriod = record.period || payroll.period;
       const person = detail.person || {
         id: payroll.person_id,
         name: payroll.person?.name || payroll.person_name,
@@ -184,8 +196,13 @@ export default function ReleasedHistoryPayroll() {
       const settings = detail.settings || {};
       const deptRates = Array.isArray(detail.departmentRates) ? detail.departmentRates : [];
       const allAttendance = Array.isArray(detail.attendance) ? detail.attendance : [];
+      // Strictly scope detailed attendance to the released payroll's cutoff period
+      // while keeping ±14d allAttendance solely for holiday eligibility boundary checks.
+      const periodAttendance = Array.isArray(detail.periodAttendance)
+        ? detail.periodAttendance
+        : filterAttendanceToPeriod(allAttendance, activePeriod);
       const detailedAttendance = getDetailedAttendance(
-        allAttendance,
+        periodAttendance,
         payroll.person_id,
         settings,
         deptRates,
@@ -195,20 +212,31 @@ export default function ReleasedHistoryPayroll() {
       const deptRate =
         deptRates.find(
           (d) =>
-            (d.department || "").toLowerCase() ===
-            (person.department || "").toLowerCase(),
+            (d.department || "").toLowerCase().trim() ===
+            (person.department || "").toLowerCase().trim(),
         ) || {};
 
+      const dailyRateNum = Number(record.daily_rate ?? payroll.daily_rate ?? 0);
+      const otHourlyRate = Number(deptRate.ot_rate || 0) || dailyRateNum / 8;
+      const isEarlyInWaived = Boolean(record.waive_early_in);
+      const isOvertimeWaived = Boolean(record.waive_overtime);
+
       const fullPayroll = {
-        ...payroll,
-        dailyRate: Number(payroll.daily_rate || 0),
-        daysPresent: Number(payroll.days_present || 0),
-        gross: Number(payroll.gross || 0),
-        net: Number(payroll.net || 0),
-        lateCount: Number(payroll.late_count || 0),
+        ...record,
+        period: activePeriod,
+        dailyRate: dailyRateNum,
+        otHourlyRate,
+        daysPresent: Number(record.days_present ?? payroll.days_present ?? 0),
+        gross: Number(record.gross ?? payroll.gross ?? 0),
+        net: Number(record.net ?? payroll.net ?? 0),
+        lateCount: Number(record.late_count ?? payroll.late_count ?? 0),
         lateCountLimit: Number(settings?.late_count_limit || 5),
-        totalLateDeduction: Number(payroll.total_late_deduction || 0),
-        totalDeductions: Number(payroll.total_deductions || 0),
+        totalLateDeduction: Number(record.total_late_deduction ?? payroll.total_late_deduction ?? 0),
+        totalDeductions: Number(record.total_deductions ?? payroll.total_deductions ?? 0),
+        waive_early_in: isEarlyInWaived ? 1 : 0,
+        isEarlyInWaived,
+        waive_overtime: isOvertimeWaived ? 1 : 0,
+        isOvertimeWaived,
         sss: person.sss ? Number(deptRate.sss || 0) : 0,
         pag_ibig: person.pag_ibig ? Number(deptRate.pag_ibig || 0) : 0,
         philhealth: person.philhealth ? Number(deptRate.philhealth || 0) : 0,
@@ -750,6 +778,7 @@ export default function ReleasedHistoryPayroll() {
             period={selected.period}
             released={true}
             settings={modalData.settings}
+            departmentRates={modalData.departmentRates}
           />
         ))}
     </div>
