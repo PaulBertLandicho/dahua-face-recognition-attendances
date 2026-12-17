@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import Swal from "sweetalert2";
-import { FiSun, FiMoon, FiAlertTriangle, FiCalendar, FiClock, FiDollarSign } from "react-icons/fi";
+import { FiSun, FiMoon, FiAlertTriangle, FiCalendar, FiClock, FiDollarSign, FiMail } from "react-icons/fi";
 import { supabase } from "../mysqlClient";
 import HolidayManagerGlobal from "./HolidayManager";
+import EmailNotificationSettings from "./EmailNotificationSettings";
 
 const DEFAULT_SETTINGS = {
   morning_start: "08:00",
@@ -24,7 +25,13 @@ const DEFAULT_SETTINGS = {
 
 export default function AdminSettings() {
   const [searchParams] = useSearchParams();
-  const initialTab = searchParams.get("tab") === "holidays" ? "holidays" : "work-hours";
+  const rawTab = searchParams.get("tab");
+  const initialTab =
+    rawTab === "holidays"
+      ? "holidays"
+      : rawTab === "notifications"
+      ? "notifications"
+      : "work-hours";
   const initialHolidayMonth = searchParams.get("month") || null;
 
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
@@ -33,8 +40,11 @@ export default function AdminSettings() {
   const [activeTab, setActiveTab] = useState(initialTab);
 
   useEffect(() => {
-    if (searchParams.get("tab") === "holidays") {
+    const tabParam = searchParams.get("tab");
+    if (tabParam === "holidays") {
       setActiveTab("holidays");
+    } else if (tabParam === "notifications") {
+      setActiveTab("notifications");
     }
   }, [searchParams]);
 
@@ -312,6 +322,19 @@ export default function AdminSettings() {
           >
             <FiCalendar className="text-base" />
             Manage Holidays
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("notifications")}
+            className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-semibold text-sm cursor-pointer border-none outline-none focus:outline-none ${
+              activeTab === "notifications"
+                ? "bg-[#237227] text-white hover:text-white"
+                : "text-gray-600 bg-transparent hover:text-gray-600"
+            }`}
+          >
+            <FiMail className="text-base" />
+            Email Notifications
           </button>
         </div>
       </div>
@@ -650,6 +673,13 @@ export default function AdminSettings() {
       {activeTab === "holidays" && (
         <div>
           <HolidayManagerGlobal initialMonth={initialHolidayMonth} />
+        </div>
+      )}
+
+      {/* Tab 3: Email Notifications */}
+      {activeTab === "notifications" && (
+        <div>
+          <EmailNotificationSettings />
         </div>
       )}
     </div>

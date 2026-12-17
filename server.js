@@ -482,6 +482,17 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
           SET NEW.attendance_slot = 'afternoon_time_out';
           SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time - INTERVAL 1 DAY));
           SET NEW.status = 'overtime';
+        ELSEIF NEW.event = 'time-in' AND TIME(NEW.device_time) > configured_morning_end THEN
+          SET NEW.event = 'time-in';
+          SET NEW.attendance_slot = 'morning_time_in';
+          SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time));
+          IF NEW.status IS NULL OR NEW.status = '' OR NEW.status = 'present' OR NEW.status = 'on-time' THEN
+            IF TIME(NEW.device_time) < ADDTIME(configured_afternoon_start, SEC_TO_TIME((configured_morning_grace + 1) * 60)) THEN
+              SET NEW.status = 'on-time';
+            ELSE
+              SET NEW.status = 'late';
+            END IF;
+          END IF;
         ELSEIF NEW.event = 'time-out' OR TIME(NEW.device_time) > configured_morning_end THEN
           SET NEW.event = 'time-out';
           SET NEW.attendance_slot = 'afternoon_time_out';
@@ -598,6 +609,17 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
           SET NEW.attendance_slot = 'afternoon_time_out';
           SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time - INTERVAL 1 DAY));
           SET NEW.status = 'overtime';
+        ELSEIF NEW.event = 'time-in' AND TIME(NEW.device_time) > configured_morning_end THEN
+          SET NEW.event = 'time-in';
+          SET NEW.attendance_slot = 'morning_time_in';
+          SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time));
+          IF NEW.status IS NULL OR NEW.status = '' OR NEW.status = OLD.status OR OLD.event != 'time-in' OR NEW.status = 'present' OR NEW.status = 'on-time' THEN
+            IF TIME(NEW.device_time) < ADDTIME(configured_afternoon_start, SEC_TO_TIME((configured_morning_grace + 1) * 60)) THEN
+              SET NEW.status = 'on-time';
+            ELSE
+              SET NEW.status = 'late';
+            END IF;
+          END IF;
         ELSEIF NEW.event = 'time-out' OR TIME(NEW.device_time) > configured_morning_end THEN
           SET NEW.event = 'time-out';
           SET NEW.attendance_slot = 'afternoon_time_out';
@@ -1078,7 +1100,7 @@ function dedupeDahuaAttendanceByPersonDay(records, settings = null) {
       .filter((record) => record.event === "time-out")
       .sort((a, b) => a._minutes - b._minutes);
 
-    const morningIn = morningInCandidates[0];
+    let morningIn = morningInCandidates[0] || null;
     let afternoonOut = afternoonOutCandidates.length ? afternoonOutCandidates[afternoonOutCandidates.length - 1] : null;
 
     // If the employee has 2+ morning scans (e.g. 05:54 AM in and 10:00 AM out) and no afternoon out scan,
@@ -1091,6 +1113,38 @@ function dedupeDahuaAttendanceByPersonDay(records, settings = null) {
           event: "time-out",
           status: "early-out",
         };
+      }
+    }
+
+    // Symmetric case: if the employee has NO morning scan and scanned in during the afternoon
+    // (either 2+ same-day afternoon scans >= 5 minutes apart, e.g. 13:06 in & 17:30 out,
+    // or a single afternoon scan explicitly marked as Check-In with AttendanceState 1 or 3),
+    // preserve the first afternoon scan as their Time In so it isn't dropped by the later Time Out.
+    if (!morningIn && afternoonOutCandidates.length > 0) {
+      const sameDayAfternoon = afternoonOutCandidates.filter((r) => r._minutes < 24 * 60);
+      if (sameDayAfternoon.length > 0) {
+        const firstAfternoonScan = sameDayAfternoon[0];
+        const rawState = String(
+          firstAfternoonScan.attendance_state ?? firstAfternoonScan.AttendanceState ?? ""
+        ).trim();
+        const isExplicitCheckInState = rawState === "1" || rawState === "3";
+        const hasLaterOut =
+          afternoonOut && afternoonOut._minutes - firstAfternoonScan._minutes >= 5;
+
+        if (hasLaterOut) {
+          morningIn = {
+            ...firstAfternoonScan,
+            event: "time-in",
+            status: firstAfternoonScan._minutes <= afternoonStart + morningGrace ? "on-time" : "late",
+          };
+        } else if (sameDayAfternoon.length === 1 && isExplicitCheckInState) {
+          morningIn = {
+            ...firstAfternoonScan,
+            event: "time-in",
+            status: firstAfternoonScan._minutes <= afternoonStart + morningGrace ? "on-time" : "late",
+          };
+          afternoonOut = null;
+        }
       }
     }
 
@@ -3162,6 +3216,7 @@ app.post(["/api/attendance/import", "/attendance/import", "/api/dahua/import", "
       person_id: String(r.person_id || r.UserID || r.userID || r.CardNo || "").trim(),
       name: r.name || r.CardName || r.Name || null,
       event: mapDahuaAttendanceEvent(r),
+      attendance_state: firstValue(r, ["AttendanceState", "attendance_state", "attendanceState"]),
       point: r.point || r.AttendancePoint || r.Point || null,
       method: mapDahuaAttendanceMethod(r.method || r.Method),
       device_time: normalizeDahuaDeviceTime(r.device_time || r.CreateTime || r.Time),
@@ -3216,6 +3271,7 @@ app.post("/api/dahua/sync-attendance", requireStaffAuth, async (req, res) => {
         person_id: firstValue(record, ["UserID", "userID", "CardNo"]),
         name: firstValue(record, ["CardName", "Name", "name"]) || null,
         event: mapDahuaAttendanceEvent(record),
+        attendance_state: firstValue(record, ["AttendanceState", "attendance_state", "attendanceState"]),
         point: firstValue(record, ["AttendancePoint", "Point", "point"]),
         method: mapDahuaAttendanceMethod(firstValue(record, ["Method", "method"])),
         device_time: normalizeDahuaDeviceTime(firstValue(record, ["CreateTime", "Time", "time"])),
@@ -4460,6 +4516,7 @@ if (AUTO_SYNC_ATTENDANCE_MINUTES > 0 && process.env.SKIP_SERVER_LISTEN !== "1") 
             person_id: firstValue(record, ["UserID", "userID", "CardNo"]),
             name: firstValue(record, ["CardName", "Name", "name"]) || null,
             event: mapDahuaAttendanceEvent(record),
+            attendance_state: firstValue(record, ["AttendanceState", "attendance_state", "attendanceState"]),
             point: firstValue(record, ["AttendancePoint", "Point", "point"]),
             method: mapDahuaAttendanceMethod(firstValue(record, ["Method", "method"])),
             device_time: normalizeDahuaDeviceTime(firstValue(record, ["CreateTime", "Time", "time"])),
@@ -5031,6 +5088,14 @@ function computeAttendanceStatusServer(record, settings = {}, departmentRates = 
 
   if (nowMinutes < 3 * 60) {
     return "overtime";
+  }
+
+  if (String(record?.event || "").toLowerCase() === "time-in" && nowMinutes > morningEnd) {
+    const effectiveAfternoonStart = deptRate?.has_custom_workhours && deptRate.afternoon_start
+      ? String(deptRate.afternoon_start).slice(0, 5)
+      : String(settings?.afternoon_start || "13:00").slice(0, 5);
+    const afternoonStart = parseClockMinutesServer(effectiveAfternoonStart);
+    return nowMinutes <= afternoonStart + morningGrace ? "on-time" : "late";
   }
 
   if (nowMinutes > morningEnd || String(record?.event || "").toLowerCase() === "time-out") {
@@ -6430,6 +6495,1316 @@ app.get("/api/persons/descriptors", requireAdmin, async (req, res) => {
   }
 });
 
+// ==========================================
+// AUTOMATED MISSING PUNCH EMAIL NOTIFICATIONS (RESEND API -> GMAIL)
+// ==========================================
+const DEFAULT_RESEND_FROM_EMAIL =
+  "Multifactors Attendance <noreply@attendance.multifactors-sales.com>";
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+let emailNotificationTablesReadyPromise = null;
+function ensureEmailNotificationTables() {
+  if (!emailNotificationTablesReadyPromise) {
+    emailNotificationTablesReadyPromise = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS email_notification_settings (
+          id INT PRIMARY KEY DEFAULT 1,
+          enabled TINYINT(1) NOT NULL DEFAULT 0,
+          send_to_admin TINYINT(1) NOT NULL DEFAULT 1,
+          send_to_employee TINYINT(1) NOT NULL DEFAULT 1,
+          admin_emails TEXT NULL,
+          missing_in_enabled TINYINT(1) NOT NULL DEFAULT 1,
+          missing_in_time VARCHAR(5) NOT NULL DEFAULT '10:00',
+          missing_in_end_time VARCHAR(5) NOT NULL DEFAULT '11:00',
+          missing_out_enabled TINYINT(1) NOT NULL DEFAULT 1,
+          missing_out_time VARCHAR(5) NOT NULL DEFAULT '22:00',
+          missing_out_end_time VARCHAR(5) NOT NULL DEFAULT '23:59',
+          missing_out_scope VARCHAR(20) NOT NULL DEFAULT 'same_day',
+          skip_weekends TINYINT(1) NOT NULL DEFAULT 1,
+          skip_holidays TINYINT(1) NOT NULL DEFAULT 1,
+          exclude_departments TEXT NULL,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+      try {
+        const [nsCols] = await pool.query("SHOW COLUMNS FROM email_notification_settings");
+        const nsColNames = (nsCols || []).map((c) => c.Field);
+        if (nsColNames.length > 0 && !nsColNames.includes("missing_out_scope")) {
+          await pool.query(
+            "ALTER TABLE email_notification_settings ADD COLUMN missing_out_scope VARCHAR(20) NOT NULL DEFAULT 'same_day' AFTER missing_out_time"
+          );
+        }
+        if (nsColNames.length > 0 && !nsColNames.includes("missing_in_end_time")) {
+          await pool.query(
+            "ALTER TABLE email_notification_settings ADD COLUMN missing_in_end_time VARCHAR(5) NOT NULL DEFAULT '11:00' AFTER missing_in_time"
+          );
+        }
+        if (nsColNames.length > 0 && !nsColNames.includes("missing_out_end_time")) {
+          await pool.query(
+            "ALTER TABLE email_notification_settings ADD COLUMN missing_out_end_time VARCHAR(5) NOT NULL DEFAULT '23:59' AFTER missing_out_time"
+          );
+        }
+      } catch (e) {}
+      await pool.query(
+        `INSERT IGNORE INTO email_notification_settings (id, admin_emails) VALUES (1, 'multifactors-sales@gmail.com')`
+      );
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS email_notification_logs (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          work_date DATE NOT NULL,
+          notification_type VARCHAR(32) NOT NULL,
+          target_person_id VARCHAR(64) NULL,
+          target_person_name VARCHAR(191) NULL,
+          recipient_email VARCHAR(191) NOT NULL,
+          subject VARCHAR(255) NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'sent',
+          provider_message_id VARCHAR(191) NULL,
+          error_message TEXT NULL,
+          dedupe_key VARCHAR(255) NULL,
+          trigger_source VARCHAR(32) NOT NULL DEFAULT 'scheduler',
+          sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_email_notif_dedupe (dedupe_key),
+          INDEX idx_email_notif_sent_at (sent_at),
+          INDEX idx_email_notif_work_date (work_date, notification_type)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+    })().catch((err) => {
+      emailNotificationTablesReadyPromise = null;
+      console.warn("email notification tables init warning:", err.message);
+    });
+  }
+  return emailNotificationTablesReadyPromise;
+}
+
+if (process.env.SKIP_SERVER_LISTEN !== "1") {
+  ensureEmailNotificationTables();
+}
+
+function getManilaNowParts(nowDate = new Date()) {
+  const dateObj = nowDate instanceof Date ? nowDate : new Date(nowDate);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(dateObj);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== "literal") map[p.type] = p.value;
+  }
+  const hour = map.hour === "24" ? "00" : String(map.hour || "00").padStart(2, "0");
+  const minute = String(map.minute || "00").padStart(2, "0");
+  const dateYmd = `${map.year}-${map.month}-${map.day}`;
+  return {
+    dateYmd,
+    timeHm: `${hour}:${minute}`,
+    dayOfWeek: getYmdDayOfWeekServer(dateYmd),
+  };
+}
+
+function shiftYmdDaysServer(ymd, deltaDays) {
+  const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  dt.setUTCDate(dt.getUTCDate() + Number(deltaDays || 0));
+  const y = dt.getUTCFullYear();
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${mo}-${d}`;
+}
+
+function getYmdDayOfWeekServer(ymd) {
+  const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return -1;
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
+}
+
+function formatHumanDateLongServer(ymd) {
+  const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return String(ymd || "");
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+  return dt.toLocaleDateString("en-US", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function formatHumanDateShortServer(ymd) {
+  const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return String(ymd || "");
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+  return dt.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function formatHhmmTo12hServer(hhmm) {
+  const m = String(hhmm || "").match(/^(\d{1,2}):(\d{2})/);
+  if (!m) return String(hhmm || "8:00 AM");
+  let h = Number(m[1]);
+  const min = m[2];
+  const suffix = h >= 12 ? "PM" : "AM";
+  h = h % 12;
+  if (h === 0) h = 12;
+  return `${h}:${min} ${suffix}`;
+}
+
+function escapeHtmlServer(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function parseEmailListServer(raw) {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      String(raw)
+        .split(/[,;\n]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => EMAIL_REGEX.test(s))
+    )
+  );
+}
+
+function parseExcludedDepartmentsServer(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((d) => String(d || "").trim()).filter(Boolean);
+  }
+  const str = String(raw).trim();
+  if (!str) return [];
+  try {
+    const parsed = JSON.parse(str);
+    if (Array.isArray(parsed)) {
+      return parsed.map((d) => String(d || "").trim()).filter(Boolean);
+    }
+  } catch (e) {}
+  return str
+    .split(/[,;\n]+/)
+    .map((d) => d.trim())
+    .filter(Boolean);
+}
+
+function normalizeEmailNotificationSettingsRow(row) {
+  const r = row || {};
+  const missingInTime = HHMM_REGEX.test(String(r.missing_in_time || "")) ? String(r.missing_in_time) : "10:00";
+  const rawMissingInEnd = HHMM_REGEX.test(String(r.missing_in_end_time || "")) ? String(r.missing_in_end_time) : "11:00";
+  const missingInEndTime = rawMissingInEnd >= missingInTime ? rawMissingInEnd : "23:59";
+  const missingOutTime = HHMM_REGEX.test(String(r.missing_out_time || "")) ? String(r.missing_out_time) : "22:00";
+  const rawMissingOutEnd = HHMM_REGEX.test(String(r.missing_out_end_time || "")) ? String(r.missing_out_end_time) : "23:59";
+  const missingOutEndTime = rawMissingOutEnd >= missingOutTime ? rawMissingOutEnd : "23:59";
+
+  return {
+    id: 1,
+    enabled: Boolean(Number(r.enabled ?? 0)),
+    send_to_admin: r.send_to_admin === undefined ? true : Boolean(Number(r.send_to_admin)),
+    send_to_employee: r.send_to_employee === undefined ? true : Boolean(Number(r.send_to_employee)),
+    admin_emails: String(r.admin_emails ?? "multifactors-sales@gmail.com").trim(),
+    missing_in_enabled: r.missing_in_enabled === undefined ? true : Boolean(Number(r.missing_in_enabled)),
+    missing_in_time: missingInTime,
+    missing_in_end_time: missingInEndTime,
+    missing_out_enabled: r.missing_out_enabled === undefined ? true : Boolean(Number(r.missing_out_enabled)),
+    missing_out_time: missingOutTime,
+    missing_out_end_time: missingOutEndTime,
+    missing_out_scope: r.missing_out_scope === "previous_day" ? "previous_day" : "same_day",
+    skip_weekends: r.skip_weekends === undefined ? true : Boolean(Number(r.skip_weekends)),
+    skip_holidays: r.skip_holidays === undefined ? true : Boolean(Number(r.skip_holidays)),
+    exclude_departments: parseExcludedDepartmentsServer(r.exclude_departments),
+    updated_at: r.updated_at || null,
+  };
+}
+
+async function getEmailNotificationSettingsRow() {
+  await ensureEmailNotificationTables();
+  const [rows] = await pool.query("SELECT * FROM email_notification_settings WHERE id = 1 LIMIT 1");
+  return normalizeEmailNotificationSettingsRow(rows && rows[0]);
+}
+
+function getResendFromEmailServer() {
+  const raw = String(process.env.RESEND_FROM_EMAIL || "").trim().replace(/^"(.*)"$/, "$1");
+  return raw || DEFAULT_RESEND_FROM_EMAIL;
+}
+
+function sendResendEmailServer({ to, subject, html, text, from }) {
+  const apiKey = String(process.env.RESEND_API_KEY || "").trim();
+  if (!apiKey) {
+    return Promise.resolve({
+      ok: false,
+      statusCode: 503,
+      error: "RESEND_API_KEY is not configured on the server (.env.local).",
+    });
+  }
+
+  const fromHeader = from || getResendFromEmailServer();
+  const recipients = Array.isArray(to) ? to : [to];
+  const bodyStr = JSON.stringify({
+    from: fromHeader,
+    to: recipients,
+    subject,
+    html,
+    text,
+  });
+
+  return new Promise((resolve) => {
+    const req = https.request(
+      {
+        hostname: "api.resend.com",
+        port: 443,
+        path: "/emails",
+        method: "POST",
+        timeout: 15000,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(bodyStr),
+        },
+      },
+      (res) => {
+        let raw = "";
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          let parsed = {};
+          try {
+            parsed = raw ? JSON.parse(raw) : {};
+          } catch (e) {
+            parsed = { message: raw };
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve({
+              ok: true,
+              statusCode: res.statusCode,
+              id: parsed.id || null,
+            });
+          } else {
+            resolve({
+              ok: false,
+              statusCode: res.statusCode || 500,
+              error: parsed.message || parsed.error || `Resend HTTP ${res.statusCode}`,
+            });
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, statusCode: 504, error: "Resend API request timed out." });
+    });
+    req.on("error", (err) => {
+      resolve({ ok: false, statusCode: 502, error: err.message || "Network error contacting Resend API." });
+    });
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
+function buildMissingTimeInEmailTemplate({ person, workDate, checkTimeHm = "08:00" }) {
+  const shortDate = formatHumanDateShortServer(workDate);
+  const longDate = formatHumanDateLongServer(workDate);
+  const asOfLabel = formatHhmmTo12hServer(checkTimeHm);
+  const name = person?.name || "Employee";
+  const empId = String(person?.id || "-");
+  const dept = person?.department || "Unassigned";
+
+  const subject = `Attendance Reminder Missing Time-In — ${shortDate}`;
+  const text = [
+    `Multifactors Sales — Attendance System`,
+    ``,
+    `Hi ${name},`,
+    ``,
+    `Our attendance system noticed that you have no Time-In recorded for today:`,
+    ``,
+    `Date: ${longDate}`,
+    `Employee ID: ${empId}`,
+    `Department: ${dept}`,
+    `Status: Missing Time-In (as of ${asOfLabel})`,
+    ``,
+    `What to do:`,
+    `- If you are at the office or field site, please scan your attendance right away.`,
+    `- If you already reported for work or are on approved leave/field assignment, please inform HR / Admin so your attendance record can be updated.`,
+    ``,
+    `This is an automated reminder from Multifactors Sales Attendance System.`,
+  ].join("\n");
+
+  const html = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background-color:#f4f7f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background:#237227;color:#ffffff;padding:20px 24px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Multifactors Sales — Attendance System</h2>
+    </div>
+    <div style="padding:24px;line-height:1.6;font-size:14px;">
+      <p style="margin-top:0;">Hi <strong>${escapeHtmlServer(name)}</strong>,</p>
+      <p>Our attendance system noticed that you have <strong>no Time-In recorded</strong> for today:</p>
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;">
+        <tr><td style="padding:8px 12px;font-weight:700;width:140px;border-bottom:1px solid #e5e7eb;">Date:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(longDate)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Employee ID:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(empId)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Department:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(dept)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;">Status:</td><td style="padding:8px 12px;color:#b45309;font-weight:700;">Missing Time-In (as of ${escapeHtmlServer(asOfLabel)})</td></tr>
+      </table>
+      <p style="margin-bottom:6px;"><strong>What to do:</strong></p>
+      <ul style="margin-top:0;padding-left:20px;">
+        <li>If you are at the office or field site, please scan your attendance right away.</li>
+        <li>If you already reported for work or are on approved leave/field assignment, please inform <strong>HR / Admin</strong> so your attendance record can be updated.</li>
+      </ul>
+      <p style="margin-top:24px;font-size:12px;color:#6b7280;border-top:1px solid #e5e7eb;padding-top:12px;">
+        <em>This is an automated reminder from Multifactors Sales Attendance System.</em>
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  return { subject, html, text };
+}
+
+function buildMissingTimeOutEmailTemplate({ person, workDate, recordedTimeIn, isSameDay = false }) {
+  const shortDate = formatHumanDateShortServer(workDate);
+  const longDate = formatHumanDateLongServer(workDate);
+  const name = person?.name || "Employee";
+  const empId = String(person?.id || "-");
+  const dept = person?.department || "Unassigned";
+  const inDisplay = recordedTimeIn || "Recorded";
+  const leadText = isSameDay
+    ? "You timed in today, but we have no Time-Out recorded yet for your shift:"
+    : "You timed in yesterday, but we have no Time-Out recorded for your shift:";
+  const leadHtml = isSameDay
+    ? "You timed in today, but we have <strong>no Time-Out recorded yet</strong> for your shift:"
+    : "You timed in yesterday, but we have <strong>no Time-Out recorded</strong> for your shift:";
+
+  const subject = `Attendance Reminder Missing Time-Out — ${shortDate}`;
+  const text = [
+    `Multifactors Sales — Attendance System`,
+    ``,
+    `Hi ${name},`,
+    ``,
+    leadText,
+    ``,
+    `Date: ${longDate}`,
+    `Employee ID: ${empId}`,
+    `Department: ${dept}`,
+    `Recorded Time-In: ${inDisplay}`,
+    `Recorded Time-Out: Missing`,
+    ``,
+    `Important: Unresolved missing time-outs are counted as a half-day (0.5 day) in payroll. Please coordinate with HR / Admin to verify and update your time-out.`,
+    ``,
+    `This is an automated reminder from Multifactors Sales Attendance System.`,
+  ].join("\n");
+
+  const html = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background-color:#f4f7f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background:#237227;color:#ffffff;padding:20px 24px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Multifactors Sales — Attendance System</h2>
+    </div>
+    <div style="padding:24px;line-height:1.6;font-size:14px;">
+      <p style="margin-top:0;">Hi <strong>${escapeHtmlServer(name)}</strong>,</p>
+      <p>${leadHtml}</p>
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;">
+        <tr><td style="padding:8px 12px;font-weight:700;width:160px;border-bottom:1px solid #e5e7eb;">Date:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(longDate)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Employee ID:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(empId)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Department:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(dept)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Recorded Time-In:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(inDisplay)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;">Recorded Time-Out:</td><td style="padding:8px 12px;color:#dc2626;font-weight:700;">Missing</td></tr>
+      </table>
+      <div style="background:#fef3c7;border:1px solid #fde68a;border-radius:8px;padding:12px 14px;color:#92400e;">
+        <strong>Important:</strong> Unresolved missing time-outs are counted as a <strong>half-day (0.5 day)</strong> in payroll. Please coordinate with <strong>HR / Admin</strong> to verify and update your time-out.
+      </div>
+      <p style="margin-top:24px;font-size:12px;color:#6b7280;border-top:1px solid #e5e7eb;padding-top:12px;">
+        <em>This is an automated reminder from Multifactors Sales Attendance System.</em>
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  return { subject, html, text };
+}
+
+function buildAdminDigestEmailTemplate({ checkType, workDate, flaggedRows, checkTimeHm = "08:00" }) {
+  const shortDate = formatHumanDateShortServer(workDate);
+  const longDate = formatHumanDateLongServer(workDate);
+  const issueLabel = checkType === "missing_in" ? "Missing Time-In" : "Missing Time-Out";
+  const count = flaggedRows.length;
+  const subject = `[Attendance Alert] ${count} Employee(s) ${issueLabel} — ${shortDate}`;
+
+  const rowsHtml = flaggedRows
+    .map(
+      (r) => `
+      <tr>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(r.personId)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;font-weight:600;">${escapeHtmlServer(r.name)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(r.department || "Unassigned")}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(r.recordedTimeIn || "—")}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;color:#b45309;font-weight:600;">${escapeHtmlServer(issueLabel)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;font-size:12px;">${escapeHtmlServer(r.employeeEmailStatus || (r.email ? r.email : "No email on file"))}</td>
+      </tr>`
+    )
+    .join("");
+
+  const textLines = [
+    `Multifactors Sales — Daily Missing Punch Summary`,
+    `Check Type: ${issueLabel}${checkType === "missing_in" ? ` (as of ${formatHhmmTo12hServer(checkTimeHm)})` : ""}`,
+    `Work Date: ${longDate}`,
+    `Total Flagged: ${count} employee(s)`,
+    ``,
+    ...flaggedRows.map(
+      (r) =>
+        `- [ID ${r.personId}] ${r.name} (${r.department || "Unassigned"}) | Time-In: ${r.recordedTimeIn || "None"} | ${r.employeeEmailStatus || r.email || "No email on file"}`
+    ),
+    ``,
+    `Open Attendance Records: https://attendance.multifactors-sales.com/admin/attendance`,
+  ];
+
+  const html = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background-color:#f4f7f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <div style="max-width:720px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background:#237227;color:#ffffff;padding:20px 24px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Multifactors Sales — Daily Missing Punch Summary</h2>
+    </div>
+    <div style="padding:24px;line-height:1.6;font-size:14px;">
+      <p style="margin:0 0 6px;"><strong>Check Type:</strong> ${escapeHtmlServer(issueLabel)}${checkType === "missing_in" ? ` (as of ${escapeHtmlServer(formatHhmmTo12hServer(checkTimeHm))})` : ""}</p>
+      <p style="margin:0 0 6px;"><strong>Work Date:</strong> ${escapeHtmlServer(longDate)}</p>
+      <p style="margin:0 0 16px;"><strong>Total Flagged:</strong> ${count} employee(s)</p>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e5e7eb;">
+        <thead>
+          <tr style="background:#f3f4f6;text-align:left;">
+            <th style="padding:9px 10px;border-bottom:2px solid #d1d5db;">ID</th>
+            <th style="padding:9px 10px;border-bottom:2px solid #d1d5db;">Employee Name</th>
+            <th style="padding:9px 10px;border-bottom:2px solid #d1d5db;">Department</th>
+            <th style="padding:9px 10px;border-bottom:2px solid #d1d5db;">Recorded Time-In</th>
+            <th style="padding:9px 10px;border-bottom:2px solid #d1d5db;">Issue</th>
+            <th style="padding:9px 10px;border-bottom:2px solid #d1d5db;">Employee Reminder</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <div style="margin-top:20px;">
+        <a href="https://attendance.multifactors-sales.com/admin/attendance" style="display:inline-block;background:#237227;color:#ffffff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:8px;">Open Attendance Records &rarr;</a>
+      </div>
+      <p style="margin-top:24px;font-size:12px;color:#6b7280;border-top:1px solid #e5e7eb;padding-top:12px;">
+        <em>Automated attendance alert — Multifactors Sales Attendance System.</em>
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  return { subject, html, text: textLines.join("\n") };
+}
+
+function buildTestEmailTemplate({ recipientEmail, triggeredBy }) {
+  const nowManila = getManilaNowParts(new Date());
+  const subject = `[Test] Multifactors Attendance Email Notifications Ready`;
+  const text = `This is a test email from Multifactors Sales Attendance System confirming Resend API delivery to ${recipientEmail} (sent ${nowManila.dateYmd} ${nowManila.timeHm} Asia/Manila by ${triggeredBy || "Admin"}).`;
+  const html = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background-color:#f4f7f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background:#237227;color:#ffffff;padding:20px 24px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Multifactors Sales — Attendance System</h2>
+    </div>
+    <div style="padding:24px;line-height:1.6;font-size:14px;">
+      <p style="margin-top:0;"><strong>Email Notifications Connected!</strong></p>
+      <p>This test email confirms your Resend domain (<code>attendance.multifactors-sales.com</code>) is properly configured and delivering to <strong>${escapeHtmlServer(recipientEmail)}</strong>.</p>
+      <p style="font-size:12px;color:#6b7280;">Sent on ${escapeHtmlServer(nowManila.dateYmd)} at ${escapeHtmlServer(formatHhmmTo12hServer(nowManila.timeHm))} (Asia/Manila) by ${escapeHtmlServer(triggeredBy || "Admin")}.</p>
+    </div>
+  </div>
+</body>
+</html>`;
+  return { subject, html, text };
+}
+
+function extractWallClockPartsServer(deviceTime) {
+  const str = String(deviceTime || "").trim();
+  const m = str.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})/);
+  if (m) {
+    return { dateYmd: m[1], hour: Number(m[2]), minute: Number(m[3]) };
+  }
+  const dt = new Date(str);
+  if (Number.isNaN(dt.getTime())) return null;
+  const parts = getManilaNowParts(dt);
+  const [h, mi] = parts.timeHm.split(":").map(Number);
+  return { dateYmd: parts.dateYmd, hour: h, minute: mi };
+}
+
+function resolveAttendanceWorkDateServer(row) {
+  if (row?.attendance_work_date) {
+    return String(row.attendance_work_date).slice(0, 10);
+  }
+  const parts = extractWallClockPartsServer(row?.device_time);
+  if (!parts) return "";
+  return parts.hour < 3 ? shiftYmdDaysServer(parts.dateYmd, -1) : parts.dateYmd;
+}
+
+async function detectMissingPunchesForDateServer({ checkType, workDate, settings }) {
+  const dow = getYmdDayOfWeekServer(workDate);
+  if (settings.skip_weekends && (dow === 0 || dow === 6)) {
+    return {
+      checkType,
+      workDate,
+      skippedReason: "weekend",
+      flagged: [],
+      totalChecked: 0,
+    };
+  }
+
+  const [holidayRows] = await pool.query(
+    "SELECT id, department, date, type, description FROM holidays WHERE date = ?",
+    [workDate]
+  );
+  const globalHoliday = (holidayRows || []).find((h) => !String(h.department || "").trim());
+  if (settings.skip_holidays && globalHoliday) {
+    return {
+      checkType,
+      workDate,
+      skippedReason: `holiday (${globalHoliday.description || globalHoliday.type || "Holiday"})`,
+      flagged: [],
+      totalChecked: 0,
+    };
+  }
+  const deptHolidaySet = new Set(
+    settings.skip_holidays
+      ? (holidayRows || [])
+          .map((h) => String(h.department || "").trim().toLowerCase())
+          .filter(Boolean)
+      : []
+  );
+
+  const [personRows] = await pool.query(
+    `SELECT id, name, department, email, role, archived
+     FROM persons
+     WHERE (archived = 0 OR archived IS NULL)
+       AND LOWER(COALESCE(role, 'employee')) = 'employee'
+     ORDER BY CAST(id AS UNSIGNED) ASC, name ASC`
+  );
+
+  const excludedDeptSet = new Set(
+    (settings.exclude_departments || []).map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+  );
+
+  const eligiblePersons = (personRows || []).filter((p) => {
+    const deptNorm = String(p.department || "").trim().toLowerCase();
+    if (deptNorm && deptHolidaySet.has(deptNorm)) return false;
+    if (checkType === "missing_in" && deptNorm && excludedDeptSet.has(deptNorm)) return false;
+    return true;
+  });
+
+  const nextDay = shiftYmdDaysServer(workDate, 1);
+  const [attRows] = await pool.query(
+    `SELECT id, person_id, event, device_time, attendance_work_date, status, archived
+     FROM attendance
+     WHERE (archived = 0 OR archived IS NULL)
+       AND (
+         attendance_work_date = ?
+         OR (device_time >= ? AND device_time <= ?)
+       )
+     ORDER BY device_time ASC`,
+    [workDate, `${workDate} 03:00:00`, `${nextDay} 02:59:59`]
+  );
+
+  const byPerson = new Map();
+  for (const row of attRows || []) {
+    const rowWorkDate = resolveAttendanceWorkDateServer(row);
+    if (rowWorkDate !== workDate) continue;
+    const pid = String(row.person_id);
+    if (!byPerson.has(pid)) byPerson.set(pid, []);
+    byPerson.get(pid).push(row);
+  }
+
+  const flagged = [];
+  for (const person of eligiblePersons) {
+    const pid = String(person.id);
+    const recs = byPerson.get(pid) || [];
+
+    let hasTimeIn = false;
+    let earliestInDisplay = null;
+    let hasTimeOut = false;
+
+    for (const r of recs) {
+      const clock = extractWallClockPartsServer(r.device_time);
+      if (!clock) continue;
+      const ev = String(r.event || "").toLowerCase();
+      const isExplicitOut = ev === "time-out";
+      const hhmm = `${String(clock.hour).padStart(2, "0")}:${String(clock.minute).padStart(2, "0")}`;
+
+      if (clock.hour < 3) {
+        hasTimeOut = true;
+      } else if (clock.hour < 12) {
+        if (!isExplicitOut && !hasTimeIn) {
+          hasTimeIn = true;
+          earliestInDisplay = formatHhmmTo12hServer(hhmm);
+        } else if (isExplicitOut) {
+          hasTimeOut = true;
+        }
+      } else {
+        hasTimeOut = true;
+      }
+    }
+
+    const cleanEmail = String(person.email || "").trim().toLowerCase();
+    const validEmail = EMAIL_REGEX.test(cleanEmail) ? cleanEmail : null;
+
+    if (checkType === "missing_in" && !hasTimeIn) {
+      flagged.push({
+        personId: pid,
+        name: person.name || `Employee ${pid}`,
+        department: person.department || "",
+        email: validEmail,
+        recordedTimeIn: null,
+        issue: "Missing Time-In",
+      });
+    } else if (checkType === "missing_out" && hasTimeIn && !hasTimeOut) {
+      flagged.push({
+        personId: pid,
+        name: person.name || `Employee ${pid}`,
+        department: person.department || "",
+        email: validEmail,
+        recordedTimeIn: earliestInDisplay,
+        issue: "Missing Time-Out",
+      });
+    }
+  }
+
+  return {
+    checkType,
+    workDate,
+    skippedReason: null,
+    flagged,
+    totalChecked: eligiblePersons.length,
+  };
+}
+
+let missingPunchRunInFlight = false;
+
+async function runMissingPunchNotificationCheckServer({
+  mode = "auto",
+  workDate = null,
+  dryRun = false,
+  triggerSource = "manual",
+  nowDate = new Date(),
+  emailSender = null,
+  paceMs = 600,
+} = {}) {
+  if (!dryRun && missingPunchRunInFlight) {
+    return { busy: true, message: "A notification check is already in progress.", checks: [] };
+  }
+  if (!dryRun) missingPunchRunInFlight = true;
+
+  try {
+    const settings = await getEmailNotificationSettingsRow();
+    const nowManila = getManilaNowParts(nowDate);
+    const todayYmd = nowManila.dateYmd;
+    const yesterdayYmd = shiftYmdDaysServer(todayYmd, -1);
+
+    if (!dryRun && mode === "auto" && triggerSource !== "manual" && !settings.enabled) {
+      return {
+        disabled: true,
+        manilaNow: nowManila,
+        message: "Automated missing-punch email notifications are disabled in settings.",
+        checks: [],
+        totals: { sent: 0, skipped: 0, failed: 0, alreadySent: 0 },
+      };
+    }
+
+    const missingOutDefaultDate =
+      settings.missing_out_scope === "previous_day" ? yesterdayYmd : todayYmd;
+
+    const plannedChecks = [];
+    if (mode === "missing_in") {
+      plannedChecks.push({ checkType: "missing_in", workDate: workDate || todayYmd });
+    } else if (mode === "missing_out") {
+      plannedChecks.push({ checkType: "missing_out", workDate: workDate || missingOutDefaultDate });
+    } else if (mode === "configured") {
+      if (settings.missing_in_enabled) {
+        plannedChecks.push({ checkType: "missing_in", workDate: workDate || todayYmd });
+      }
+      if (settings.missing_out_enabled) {
+        plannedChecks.push({
+          checkType: "missing_out",
+          workDate:
+            workDate ||
+            (settings.missing_out_scope === "previous_day" ? yesterdayYmd : todayYmd),
+        });
+      }
+    } else if (mode === "both") {
+      plannedChecks.push({ checkType: "missing_in", workDate: workDate || todayYmd });
+      plannedChecks.push({
+        checkType: "missing_out",
+        workDate:
+          settings.missing_out_scope === "previous_day"
+            ? (workDate ? shiftYmdDaysServer(workDate, -1) : yesterdayYmd)
+            : (workDate || todayYmd),
+      });
+    } else {
+      // mode === "auto" — enforce strict Asia/Manila Start–End windows
+      if (
+        settings.missing_in_enabled &&
+        nowManila.timeHm >= settings.missing_in_time &&
+        nowManila.timeHm <= settings.missing_in_end_time
+      ) {
+        plannedChecks.push({ checkType: "missing_in", workDate: workDate || todayYmd });
+      }
+      if (
+        settings.missing_out_enabled &&
+        nowManila.timeHm >= settings.missing_out_time &&
+        nowManila.timeHm <= settings.missing_out_end_time
+      ) {
+        plannedChecks.push({ checkType: "missing_out", workDate: workDate || missingOutDefaultDate });
+      }
+    }
+
+    const senderFn = typeof emailSender === "function" ? emailSender : sendResendEmailServer;
+    const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+    const adminEmails = parseEmailListServer(settings.admin_emails);
+
+    const totals = { sent: 0, skipped: 0, failed: 0, alreadySent: 0 };
+    const checksOutput = [];
+
+    for (const check of plannedChecks) {
+      const detection = await detectMissingPunchesForDateServer({
+        checkType: check.checkType,
+        workDate: check.workDate,
+        settings,
+      });
+
+      if (dryRun || detection.skippedReason || detection.flagged.length === 0) {
+        checksOutput.push({
+          ...detection,
+          sent: 0,
+          skipped: 0,
+          failed: 0,
+          alreadySent: 0,
+        });
+        continue;
+      }
+
+      const empNotifType = check.checkType === "missing_in" ? "missing_time_in" : "missing_time_out";
+      const digestNotifType = check.checkType === "missing_in" ? "admin_digest_in" : "admin_digest_out";
+      let checkSent = 0;
+      let checkSkipped = 0;
+      let checkFailed = 0;
+      let checkAlreadySent = 0;
+      let sentCallsInBatch = 0;
+
+      // 1. Individual employee reminders
+      for (const emp of detection.flagged) {
+        if (!settings.send_to_employee) {
+          emp.employeeEmailStatus = "Employee alerts disabled";
+          continue;
+        }
+        if (!emp.email) {
+          emp.employeeEmailStatus = "No email on file";
+          const skipKey = `${check.workDate}|${empNotifType}|NO_EMAIL|${emp.personId}`;
+          const [existingSkip] = await pool.query(
+            "SELECT id FROM email_notification_logs WHERE dedupe_key = ? LIMIT 1",
+            [skipKey]
+          );
+          if (!existingSkip || existingSkip.length === 0) {
+            await pool
+              .query(
+                `INSERT IGNORE INTO email_notification_logs
+                  (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, error_message, dedupe_key, trigger_source)
+                 VALUES (?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?)`,
+                [
+                  check.workDate,
+                  empNotifType,
+                  emp.personId,
+                  emp.name,
+                  "(none)",
+                  `Skipped: ${emp.issue}`,
+                  "No valid email on file in Persons",
+                  skipKey,
+                  triggerSource,
+                ]
+              )
+              .catch(() => {});
+          }
+          checkSkipped++;
+          totals.skipped++;
+          continue;
+        }
+
+        const dedupeKey = `${check.workDate}|${empNotifType}|${emp.email}|${emp.personId}`;
+        const [existingSent] = await pool.query(
+          "SELECT id, status FROM email_notification_logs WHERE dedupe_key = ? LIMIT 1",
+          [dedupeKey]
+        );
+        if (existingSent && existingSent[0] && existingSent[0].status === "sent") {
+          emp.employeeEmailStatus = `Already sent (${emp.email})`;
+          checkAlreadySent++;
+          totals.alreadySent++;
+          continue;
+        }
+
+        const tpl =
+          check.checkType === "missing_in"
+            ? buildMissingTimeInEmailTemplate({
+                person: { id: emp.personId, name: emp.name, department: emp.department },
+                workDate: check.workDate,
+                checkTimeHm: settings.missing_in_time,
+              })
+            : buildMissingTimeOutEmailTemplate({
+                person: { id: emp.personId, name: emp.name, department: emp.department },
+                workDate: check.workDate,
+                recordedTimeIn: emp.recordedTimeIn,
+                isSameDay: check.workDate === todayYmd,
+              });
+
+        if (sentCallsInBatch > 0) await sleep(paceMs);
+        sentCallsInBatch++;
+
+        const res = await senderFn({
+          to: emp.email,
+          subject: tpl.subject,
+          html: tpl.html,
+          text: tpl.text,
+        });
+
+        if (res.ok) {
+          emp.employeeEmailStatus = `Sent (${emp.email})`;
+          checkSent++;
+          totals.sent++;
+          await pool
+            .query(
+              `INSERT INTO email_notification_logs
+                (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+               VALUES (?, ?, ?, ?, ?, ?, 'sent', ?, NULL, ?, ?)
+               ON DUPLICATE KEY UPDATE status = 'sent', provider_message_id = VALUES(provider_message_id), error_message = NULL, sent_at = NOW()`,
+              [
+                check.workDate,
+                empNotifType,
+                emp.personId,
+                emp.name,
+                emp.email,
+                tpl.subject,
+                res.id || null,
+                dedupeKey,
+                triggerSource,
+              ]
+            )
+            .catch(() => {});
+        } else {
+          emp.employeeEmailStatus = `Failed (${emp.email})`;
+          checkFailed++;
+          totals.failed++;
+          await pool
+            .query(
+              `INSERT INTO email_notification_logs
+                (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+               VALUES (?, ?, ?, ?, ?, ?, 'failed', NULL, ?, ?, ?)
+               ON DUPLICATE KEY UPDATE status = 'failed', error_message = VALUES(error_message), sent_at = NOW()`,
+              [
+                check.workDate,
+                empNotifType,
+                emp.personId,
+                emp.name,
+                emp.email,
+                tpl.subject,
+                String(res.error || "Send failed"),
+                dedupeKey,
+                triggerSource,
+              ]
+            )
+            .catch(() => {});
+        }
+      }
+
+      // 2. Admin / HR Summary Digest
+      if (settings.send_to_admin && adminEmails.length > 0) {
+        const digestTpl = buildAdminDigestEmailTemplate({
+          checkType: check.checkType,
+          workDate: check.workDate,
+          flaggedRows: detection.flagged,
+          checkTimeHm: settings.missing_in_time,
+        });
+
+        for (const adminEmail of adminEmails) {
+          const digestKey = `${check.workDate}|${digestNotifType}|${adminEmail}|DIGEST`;
+          const [existingDigest] = await pool.query(
+            "SELECT id, status FROM email_notification_logs WHERE dedupe_key = ? LIMIT 1",
+            [digestKey]
+          );
+          if (existingDigest && existingDigest[0] && existingDigest[0].status === "sent") {
+            checkAlreadySent++;
+            totals.alreadySent++;
+            continue;
+          }
+
+          if (sentCallsInBatch > 0) await sleep(paceMs);
+          sentCallsInBatch++;
+
+          const res = await senderFn({
+            to: adminEmail,
+            subject: digestTpl.subject,
+            html: digestTpl.html,
+            text: digestTpl.text,
+          });
+
+          if (res.ok) {
+            checkSent++;
+            totals.sent++;
+            await pool
+              .query(
+                `INSERT INTO email_notification_logs
+                  (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+                 VALUES (?, ?, NULL, ?, ?, ?, 'sent', ?, NULL, ?, ?)
+                 ON DUPLICATE KEY UPDATE status = 'sent', provider_message_id = VALUES(provider_message_id), error_message = NULL, sent_at = NOW()`,
+                [
+                  check.workDate,
+                  digestNotifType,
+                  `Admin Digest (${detection.flagged.length} employee${detection.flagged.length === 1 ? "" : "s"})`,
+                  adminEmail,
+                  digestTpl.subject,
+                  res.id || null,
+                  digestKey,
+                  triggerSource,
+                ]
+              )
+              .catch(() => {});
+          } else {
+            checkFailed++;
+            totals.failed++;
+            await pool
+              .query(
+                `INSERT INTO email_notification_logs
+                  (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+                 VALUES (?, ?, NULL, ?, ?, ?, 'failed', NULL, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE status = 'failed', error_message = VALUES(error_message), sent_at = NOW()`,
+                [
+                  check.workDate,
+                  digestNotifType,
+                  `Admin Digest (${detection.flagged.length} employee${detection.flagged.length === 1 ? "" : "s"})`,
+                  adminEmail,
+                  digestTpl.subject,
+                  String(res.error || "Send failed"),
+                  digestKey,
+                  triggerSource,
+                ]
+              )
+              .catch(() => {});
+          }
+        }
+      }
+
+      checksOutput.push({
+        ...detection,
+        sent: checkSent,
+        skipped: checkSkipped,
+        failed: checkFailed,
+        alreadySent: checkAlreadySent,
+      });
+    }
+
+    return {
+      dryRun,
+      mode,
+      manilaNow: nowManila,
+      checks: checksOutput,
+      totals,
+    };
+  } finally {
+    if (!dryRun) missingPunchRunInFlight = false;
+  }
+}
+
+// GET /api/notifications/settings — Fetch missing-punch email notification settings + Resend config status
+app.get("/api/notifications/settings", requireAdmin, async (req, res) => {
+  try {
+    const settings = await getEmailNotificationSettingsRow();
+    const [deptRows] = await pool.query(
+      "SELECT DISTINCT department FROM department_rates WHERE department IS NOT NULL AND department != '' ORDER BY department ASC"
+    );
+    const [personDeptRows] = await pool.query(
+      "SELECT DISTINCT department FROM persons WHERE (archived = 0 OR archived IS NULL) AND department IS NOT NULL AND department != '' ORDER BY department ASC"
+    );
+    const availableDepartments = Array.from(
+      new Set([
+        ...(deptRows || []).map((r) => String(r.department).trim()),
+        ...(personDeptRows || []).map((r) => String(r.department).trim()),
+      ].filter(Boolean))
+    ).sort();
+
+    return res.json({
+      settings,
+      resendConfigured: Boolean(String(process.env.RESEND_API_KEY || "").trim()),
+      fromEmail: getResendFromEmailServer(),
+      availableDepartments,
+      manilaNow: getManilaNowParts(new Date()),
+      cronEndpoint: "https://attendance.multifactors-sales.com/api/notifications/missing-punch/run",
+    });
+  } catch (err) {
+    console.error("[GET /api/notifications/settings] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load notification settings." } });
+  }
+});
+
+// PUT /api/notifications/settings — Save missing-punch email notification settings
+app.put("/api/notifications/settings", requireAdmin, async (req, res) => {
+  try {
+    await ensureEmailNotificationTables();
+    const body = req.body || {};
+    const missingInTime = String(body.missing_in_time || "10:00").trim();
+    const defaultInEnd = missingInTime <= "11:00" ? "11:00" : "23:59";
+    const missingInEndTime = String(body.missing_in_end_time || defaultInEnd).trim();
+    const missingOutTime = String(body.missing_out_time || "22:00").trim();
+    const missingOutEndTime = String(body.missing_out_end_time || "23:59").trim();
+    if (
+      !HHMM_REGEX.test(missingInTime) ||
+      !HHMM_REGEX.test(missingInEndTime) ||
+      !HHMM_REGEX.test(missingOutTime) ||
+      !HHMM_REGEX.test(missingOutEndTime)
+    ) {
+      return res.status(400).json({ error: { message: "Check times must use HH:MM (24-hour) format." } });
+    }
+    if (missingInEndTime < missingInTime) {
+      return res.status(400).json({
+        error: { message: "Missing Time-In end time must be on or after its start time." },
+      });
+    }
+    if (missingOutEndTime < missingOutTime) {
+      return res.status(400).json({
+        error: { message: "Missing Time-Out end time must be on or after its start time." },
+      });
+    }
+
+    const rawAdminEmails = String(body.admin_emails || "").trim();
+    if (rawAdminEmails) {
+      const tokens = rawAdminEmails.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+      const invalid = tokens.filter((t) => !EMAIL_REGEX.test(t));
+      if (invalid.length > 0) {
+        return res.status(400).json({
+          error: { message: `Invalid admin email address(es): ${invalid.join(", ")}` },
+        });
+      }
+    }
+
+    const excludeDepts = parseExcludedDepartmentsServer(body.exclude_departments);
+    const missingOutScope = body.missing_out_scope === "previous_day" ? "previous_day" : "same_day";
+
+    await pool.query(
+      `UPDATE email_notification_settings
+       SET enabled = ?,
+           send_to_admin = ?,
+           send_to_employee = ?,
+           admin_emails = ?,
+           missing_in_enabled = ?,
+           missing_in_time = ?,
+           missing_in_end_time = ?,
+           missing_out_enabled = ?,
+           missing_out_time = ?,
+           missing_out_end_time = ?,
+           missing_out_scope = ?,
+           skip_weekends = ?,
+           skip_holidays = ?,
+           exclude_departments = ?
+       WHERE id = 1`,
+      [
+        body.enabled ? 1 : 0,
+        body.send_to_admin !== false ? 1 : 0,
+        body.send_to_employee !== false ? 1 : 0,
+        rawAdminEmails,
+        body.missing_in_enabled !== false ? 1 : 0,
+        missingInTime,
+        missingInEndTime,
+        body.missing_out_enabled !== false ? 1 : 0,
+        missingOutTime,
+        missingOutEndTime,
+        missingOutScope,
+        body.skip_weekends !== false ? 1 : 0,
+        body.skip_holidays !== false ? 1 : 0,
+        JSON.stringify(excludeDepts),
+      ]
+    );
+
+    const updated = await getEmailNotificationSettingsRow();
+    return res.json({ success: true, settings: updated });
+  } catch (err) {
+    console.error("[PUT /api/notifications/settings] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to save notification settings." } });
+  }
+});
+
+// GET /api/notifications/logs — Paginated email notification delivery history
+app.get("/api/notifications/logs", requireAdmin, async (req, res) => {
+  try {
+    await ensureEmailNotificationTables();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 15));
+    const status = String(req.query.status || "").trim().toLowerCase();
+    const type = String(req.query.type || "").trim().toLowerCase();
+    const search = String(req.query.search || "").trim();
+
+    const clauses = [];
+    const params = [];
+    if (status && ["sent", "failed", "skipped"].includes(status)) {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+    if (type) {
+      clauses.push("notification_type = ?");
+      params.push(type);
+    }
+    if (search) {
+      const like = `%${search}%`;
+      clauses.push(
+        "(target_person_name LIKE ? OR recipient_email LIKE ? OR subject LIKE ? OR provider_message_id LIKE ?)"
+      );
+      params.push(like, like, like, like);
+    }
+    const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+
+    const [countRows] = await pool.query(
+      `SELECT COUNT(*) AS total FROM email_notification_logs ${whereSql}`,
+      params
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const [rows] = await pool.query(
+      `SELECT id, work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, trigger_source, sent_at
+       FROM email_notification_logs
+       ${whereSql}
+       ORDER BY sent_at DESC, id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, pageSize, offset]
+    );
+
+    return res.json({
+      data: rows || [],
+      total,
+      page: safePage,
+      pageSize,
+      totalPages,
+    });
+  } catch (err) {
+    console.error("[GET /api/notifications/logs] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load notification logs." } });
+  }
+});
+
+// POST /api/notifications/test — Send a live Resend test email to verify Gmail delivery
+app.post("/api/notifications/test", requireAdmin, async (req, res) => {
+  try {
+    await ensureEmailNotificationTables();
+    const recipientEmail = String(req.body?.recipientEmail || "").trim().toLowerCase();
+    if (!EMAIL_REGEX.test(recipientEmail)) {
+      return res.status(400).json({ error: { message: "Please provide a valid recipient email address." } });
+    }
+    const nowManila = getManilaNowParts(new Date());
+    const tpl = buildTestEmailTemplate({
+      recipientEmail,
+      triggeredBy: req.staffUser?.email || req.staffUser?.name || "Admin",
+    });
+
+    const result = await sendResendEmailServer({
+      to: recipientEmail,
+      subject: tpl.subject,
+      html: tpl.html,
+      text: tpl.text,
+    });
+
+    await pool
+      .query(
+        `INSERT INTO email_notification_logs
+          (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+         VALUES (?, 'test', NULL, 'Test Email', ?, ?, ?, ?, ?, NULL, 'test')`,
+        [
+          nowManila.dateYmd,
+          recipientEmail,
+          tpl.subject,
+          result.ok ? "sent" : "failed",
+          result.id || null,
+          result.ok ? null : String(result.error || "Failed to send test email"),
+        ]
+      )
+      .catch(() => {});
+
+    if (!result.ok) {
+      return res.status(result.statusCode >= 400 ? result.statusCode : 502).json({
+        success: false,
+        error: { message: result.error || "Failed to send test email via Resend." },
+      });
+    }
+
+    return res.json({
+      success: true,
+      id: result.id,
+      recipientEmail,
+      fromEmail: getResendFromEmailServer(),
+      message: `Test email sent to ${recipientEmail} (Resend ID: ${result.id || "ok"}).`,
+    });
+  } catch (err) {
+    console.error("[POST /api/notifications/test] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to send test email." } });
+  }
+});
+
+// POST /api/notifications/missing-punch/preview — Dry-run preview without sending any emails
+app.post("/api/notifications/missing-punch/preview", requireAdmin, async (req, res) => {
+  try {
+    const mode = ["missing_in", "missing_out", "both", "configured", "auto"].includes(req.body?.mode)
+      ? req.body.mode
+      : "configured";
+    const workDate =
+      req.body?.workDate && /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.workDate))
+        ? String(req.body.workDate)
+        : null;
+
+    const preview = await runMissingPunchNotificationCheckServer({
+      mode,
+      workDate,
+      dryRun: true,
+      triggerSource: "preview",
+    });
+    return res.json(preview);
+  } catch (err) {
+    console.error("[POST /api/notifications/missing-punch/preview] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to preview missing punches." } });
+  }
+});
+
+// POST /api/notifications/missing-punch/run — Execute missing-punch email check (Admin UI or cPanel Cron)
+app.post("/api/notifications/missing-punch/run", requireAdminOrServiceToken, async (req, res) => {
+  try {
+    const isCronToken = !req.staffUser;
+    const rawMode = req.body?.mode || req.query?.mode || (isCronToken ? "auto" : "configured");
+    const mode = ["missing_in", "missing_out", "both", "configured", "auto"].includes(rawMode) ? rawMode : "auto";
+    const rawDate = req.body?.workDate || req.query?.workDate || null;
+    const workDate = rawDate && /^\d{4}-\d{2}-\d{2}$/.test(String(rawDate)) ? String(rawDate) : null;
+
+    const result = await runMissingPunchNotificationCheckServer({
+      mode,
+      workDate,
+      dryRun: false,
+      triggerSource: isCronToken ? "cron" : "manual",
+    });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    console.error("[POST /api/notifications/missing-punch/run] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to run missing-punch notifications." } });
+  }
+});
+
 // Serve Frontend with static caching to reduce unnecessary bandwidth downloads
 const staticDir = fs.existsSync(path.join(__dirname, "build"))
   ? path.join(__dirname, "build")
@@ -6485,6 +7860,17 @@ if (process.env.SKIP_SERVER_LISTEN !== "1") {
     setInterval(() => {
       clearHlsArtifacts();
     }, 30 * 60 * 1000);
+
+    // Automated Missing Time-In / Time-Out Email Notification Scheduler (Asia/Manila, checked every 60s)
+    setInterval(() => {
+      runMissingPunchNotificationCheckServer({
+        mode: "auto",
+        dryRun: false,
+        triggerSource: "scheduler",
+      }).catch((err) => {
+        console.warn("[Email Notifications Scheduler] warning:", err.message);
+      });
+    }, 60 * 1000);
   });
 } else {
   module.exports = {
@@ -6513,5 +7899,13 @@ if (process.env.SKIP_SERVER_LISTEN !== "1") {
     resolvePayrollDefaultCutoffServer,
     computePayrollAttendanceWindowServer,
     buildDashboardChartBucketsServer,
+    getManilaNowParts,
+    shiftYmdDaysServer,
+    buildMissingTimeInEmailTemplate,
+    buildMissingTimeOutEmailTemplate,
+    buildAdminDigestEmailTemplate,
+    detectMissingPunchesForDateServer,
+    runMissingPunchNotificationCheckServer,
+    sendResendEmailServer,
   };
 }

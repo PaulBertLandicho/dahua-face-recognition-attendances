@@ -1110,13 +1110,22 @@ export default function AttendanceTable() {
                             let label = "";
                             let configTime = "";
                             if (row.event === "time-in" || row.event === "time-out") {
-                              const rowHour = row.device_time ? new Date(row.device_time).getHours() : -1;
+                              const rowDate = row.device_time ? new Date(row.device_time) : null;
+                              const rowHour = rowDate && !isNaN(rowDate.getTime()) ? rowDate.getHours() : -1;
+                              const rowMins = rowDate && !isNaN(rowDate.getTime()) ? rowHour * 60 + rowDate.getMinutes() : -1;
+                              const mEndParts = settings.morning_end ? settings.morning_end.split(":").map(Number) : [11, 59];
+                              const mEndMins = mEndParts[0] * 60 + (mEndParts[1] || 0);
                               if (rowHour >= 0 && rowHour < 3) {
                                 label = "Afternoon Out";
                                 configTime = settings.afternoon_end;
                               } else if (row.event === "time-in") {
-                                label = "Morning In";
-                                configTime = settings.morning_start;
+                                if (rowMins > mEndMins) {
+                                  label = "Afternoon In";
+                                  configTime = settings.afternoon_start || "13:00:00";
+                                } else {
+                                  label = "Morning In";
+                                  configTime = settings.morning_start;
+                                }
                               } else {
                                 label = "Afternoon Out";
                                 configTime = settings.afternoon_end;

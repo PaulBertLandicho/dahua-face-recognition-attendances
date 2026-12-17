@@ -132,6 +132,11 @@ export function determineAttendanceStatus(
     return "overtime";
   }
 
+  if (String(eventToRecord || "").toLowerCase() === "time-in" && nowMinutes > morningEnd) {
+    const afternoonStart = toMinutes(settings?.afternoon_start || "13:00");
+    return nowMinutes <= afternoonStart + morningGrace ? "on-time" : "late";
+  }
+
   if (nowMinutes > morningEnd || String(eventToRecord || "").toLowerCase() === "time-out") {
     // System is morning-in / afternoon-out based. Any time-out or afternoon punch is evaluated against afternoonEnd.
     if (nowMinutes < afternoonEnd) {

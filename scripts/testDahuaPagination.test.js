@@ -74,6 +74,8 @@ Module._load = function patchedLoad(request, parent, isMain) {
 const {
   fetchDahuaAttendanceRecordsWithFetcher,
   syncDeduplicatedAttendanceToDb,
+  dedupeDahuaAttendanceByPersonDay,
+  computeAttendanceStatusServer,
 } = require("../server");
 
 function serializeDahuaRecords(records) {
@@ -261,5 +263,70 @@ describe("Bulk-prechecked attendance sync (syncDeduplicatedAttendanceToDb)", () 
     assert.equal(mockInsertedRows.length, 1);
     assert.equal(mockInsertedRows[0].person_id, "2");
     assert.equal(mockInsertedRows[0].device_time, "2026-11-24 07:59:00");
+  });
+});
+
+describe("Afternoon time-in deduplication and status calculation", () => {
+  const settings = {
+    morning_start: "08:00:00",
+    morning_end: "11:59:00",
+    afternoon_start: "13:10:00",
+    afternoon_end: "17:00:00",
+    morning_grace_minutes: 0,
+    afternoon_grace_minutes: 30,
+  };
+
+  it("preserves afternoon time-in and afternoon time-out when no morning scan exists (e.g. Beca 2026-12-16)", () => {
+    const raw = [
+      { person_id: "12", name: "Beca", method: "face", device_time: "2026-12-16 13:06:14", attendance_state: "3" },
+      { person_id: "12", name: "Beca", method: "face", device_time: "2026-12-16 17:30:36", attendance_state: "4" },
+      { person_id: "12", name: "Beca", method: "face", device_time: "2026-12-16 17:30:40", attendance_state: "4" },
+    ];
+    const res = dedupeDahuaAttendanceByPersonDay(raw, settings);
+    assert.equal(res.length, 2);
+    const inRow = res.find((r) => r.event === "time-in");
+    const outRow = res.find((r) => r.event === "time-out");
+    assert.ok(inRow);
+    assert.ok(outRow);
+    assert.equal(inRow.device_time, "2026-12-16 13:06:14");
+    assert.equal(inRow.status, "on-time");
+    assert.equal(outRow.device_time, "2026-12-16 17:30:40");
+    assert.equal(outRow.status, "on-time");
+  });
+
+  it("preserves a single afternoon scan explicitly marked as Check-In (AttendanceState=3) as time-in", () => {
+    const raw = [
+      { person_id: "12", name: "Beca", method: "face", device_time: "2026-12-16 13:15:00", attendance_state: "3" },
+    ];
+    const res = dedupeDahuaAttendanceByPersonDay(raw, settings);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].event, "time-in");
+    assert.equal(res[0].status, "late");
+  });
+
+  it("keeps duplicate close checkout scans (< 5 min apart) as a single time-out when no morning scan exists", () => {
+    const raw = [
+      { person_id: "12", name: "Beca", method: "face", device_time: "2026-12-16 17:30:36", attendance_state: "4" },
+      { person_id: "12", name: "Beca", method: "face", device_time: "2026-12-16 17:30:40", attendance_state: "4" },
+    ];
+    const res = dedupeDahuaAttendanceByPersonDay(raw, settings);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].event, "time-out");
+    assert.equal(res[0].device_time, "2026-12-16 17:30:40");
+  });
+
+  it("computes on-time/late status for explicit afternoon time-in rather than early-out", () => {
+    assert.equal(
+      computeAttendanceStatusServer({ event: "time-in", device_time: "2026-12-16 13:06:14" }, settings),
+      "on-time"
+    );
+    assert.equal(
+      computeAttendanceStatusServer({ event: "time-in", device_time: "2026-12-16 13:15:00" }, settings),
+      "late"
+    );
+    assert.equal(
+      computeAttendanceStatusServer({ event: "time-out", device_time: "2026-12-16 13:06:14" }, settings),
+      "early-out"
+    );
   });
 });

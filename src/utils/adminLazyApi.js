@@ -540,3 +540,93 @@ export async function fetchPersonsDescriptors({ signal } = {}) {
     return (data || []).filter((p) => p && p.descriptor);
   }
 }
+
+// --- 6. Automated Missing-Punch Email Notifications (Resend API) ---
+async function mutateAdminJson(method, path, body = {}, { signal } = {}) {
+  const apiBase = getApiBase();
+  const staffToken = getStoredAccessToken();
+  const headers = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (staffToken) {
+    headers.Authorization = `Bearer ${staffToken}`;
+  }
+
+  const res = await fetch(`${apiBase}${path}`, {
+    method,
+    headers,
+    body: JSON.stringify(body || {}),
+    credentials: "omit",
+    signal,
+  });
+
+  const parsed = await safeParseJson(res);
+  if (res.status === 401 && staffToken) {
+    notifyAuthExpired(
+      parsed?.error?.message || "Your session has expired. Please sign in again."
+    );
+  }
+  if (!res.ok || parsed?.error) {
+    const err = new Error(
+      parsed?.error?.message ||
+        parsed?.message ||
+        `Request failed (${res.status})`
+    );
+    err.status = res.status;
+    throw err;
+  }
+  return parsed;
+}
+
+export async function fetchEmailNotificationSettings({ signal } = {}) {
+  return requestAdminJson("/api/notifications/settings", {}, { signal });
+}
+
+export async function saveEmailNotificationSettings(payload, { signal } = {}) {
+  return mutateAdminJson("PUT", "/api/notifications/settings", payload, { signal });
+}
+
+export async function fetchEmailNotificationLogs(
+  { page = 1, pageSize = 15, status = "", type = "", search = "" } = {},
+  { signal } = {}
+) {
+  return requestAdminJson(
+    "/api/notifications/logs",
+    { page, pageSize, status, type, search },
+    { signal }
+  );
+}
+
+export async function sendTestNotificationEmail(recipientEmail, { signal } = {}) {
+  return mutateAdminJson(
+    "POST",
+    "/api/notifications/test",
+    { recipientEmail },
+    { signal }
+  );
+}
+
+export async function previewMissingPunchNotifications(
+  { mode = "both", workDate = null } = {},
+  { signal } = {}
+) {
+  return mutateAdminJson(
+    "POST",
+    "/api/notifications/missing-punch/preview",
+    { mode, workDate },
+    { signal }
+  );
+}
+
+export async function runMissingPunchNotifications(
+  { mode = "both", workDate = null } = {},
+  { signal } = {}
+) {
+  return mutateAdminJson(
+    "POST",
+    "/api/notifications/missing-punch/run",
+    { mode, workDate },
+    { signal }
+  );
+}
