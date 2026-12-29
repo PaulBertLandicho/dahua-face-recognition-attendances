@@ -264,6 +264,43 @@ describe("Bulk-prechecked attendance sync (syncDeduplicatedAttendanceToDb)", () 
     assert.equal(mockInsertedRows[0].person_id, "2");
     assert.equal(mockInsertedRows[0].device_time, "2026-11-24 07:59:00");
   });
+
+  it("preserves manually edited face attendance records during Dahua sync without reverting or duplicating them", async () => {
+    recordedQueries.length = 0;
+    mockInsertedRows = [];
+    mockExistingRows = [
+      {
+        person_id: "5",
+        event: "time-in",
+        device_time: "2026-12-29 08:00:00",
+        attendance_work_date: "2026-12-29",
+        method: "face",
+        ot_status: "pending",
+        manually_edited: 1,
+      },
+    ];
+
+    const payload = [
+      // Original Dahua time-in scan (08:15:22) must NOT overwrite or duplicate the manually edited 08:00:00 face row
+      { person_id: "5", name: "Dexter", event: "time-in", point: null, method: "face", device_time: "2026-12-29 08:15:22", status: "late" },
+      // Same employee's unedited afternoon time-out scan should still sync normally
+      { person_id: "5", name: "Dexter", event: "time-out", point: null, method: "face", device_time: "2026-12-29 17:02:00", status: "on-time" },
+    ];
+
+    const res = await syncDeduplicatedAttendanceToDb(payload);
+    assert.equal(res.skippedCount, 1);
+    assert.equal(res.insertedCount, 1);
+    assert.equal(mockInsertedRows.length, 1);
+    assert.equal(mockInsertedRows[0].event, "time-out");
+    assert.equal(mockInsertedRows[0].device_time, "2026-12-29 17:02:00");
+
+    // Any DELETE emitted for non-locked slots must guard against deleting manually_edited rows
+    const deleteQueries = recordedQueries.filter((q) => q.sql.toUpperCase().startsWith("DELETE FROM ATTENDANCE"));
+    assert.ok(deleteQueries.length > 0);
+    for (const dq of deleteQueries) {
+      assert.match(dq.sql, /COALESCE\(manually_edited,\s*0\)\s*=\s*0/i);
+    }
+  });
 });
 
 describe("Afternoon time-in deduplication and status calculation", () => {

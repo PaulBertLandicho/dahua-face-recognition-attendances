@@ -15,6 +15,7 @@ import {
   FiDatabase,
   FiDollarSign,
   FiUploadCloud,
+  FiFileText,
 } from "react-icons/fi";
 import offlineQueue from "../utils/offlineQueue";
 import { checkIsMobileDevice } from "../utils/deviceUtils";
@@ -236,12 +237,20 @@ export default function LandingPage({ session }) {
                 )
               )}
             </ul>
-            <Link
-              to="/scan"
-              className="mt-auto inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-3 rounded-xl bg-[#237227] hover:bg-[#1a541c] text-white font-bold text-base no-underline shadow-lg transition-colors"
-            >
-              Launch Attendance Scanner <FiArrowRight />
-            </Link>
+            <div className="mt-auto flex flex-col gap-3">
+              <Link
+                to="/scan"
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-3 rounded-xl bg-[#237227] hover:bg-[#1a541c] text-white font-bold text-base no-underline shadow-lg transition-colors"
+              >
+                Launch Attendance Scanner <FiArrowRight />
+              </Link>
+              <Link
+                to="/leave"
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-3 rounded-xl border-2 border-[#237227] text-[#237227] hover:bg-[#237227] hover:text-white font-bold text-base no-underline transition-colors"
+              >
+                <FiFileText /> Leave Form
+              </Link>
+            </div>
           </div>
 
           {/* Admin */}

@@ -56,6 +56,7 @@ const NO_FACE_CHECK_INTERVAL_MS = 250;
 
 export default function FaceVerificationGate({
   onVerified,
+  purpose = "scan",
   locationPoint,
   locationStatus,
   locationMessage,
@@ -340,7 +341,7 @@ export default function FaceVerificationGate({
           const response = await fetch(`${getApiBase()}/api/face/verify`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ descriptor: Array.from(desc) }),
+            body: JSON.stringify({ descriptor: Array.from(desc), purpose }),
           });
           if (response.ok) {
             data = await response.json();
@@ -421,6 +422,7 @@ export default function FaceVerificationGate({
               person: data.person,
               token: data.token,
               isOffline: !!data.isOffline,
+              expiresAt: data.expiresAt || null,
             });
           }
         }, 850);

@@ -119,12 +119,16 @@ CREATE TABLE `attendance` (
   `status` VARCHAR(50) NULL,
   `ot_status` VARCHAR(20) NOT NULL DEFAULT 'pending',
   `archived` TINYINT(1) NULL DEFAULT 0,
+  `manually_edited` TINYINT(1) NOT NULL DEFAULT 0,
   `photo` LONGTEXT NULL,
+  `notes` TEXT NULL,
+  `leave_request_id` BIGINT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_attendance_person` (`person_id`),
   KEY `idx_attendance_device_time` (`device_time`),
   KEY `idx_attendance_work_slot` (`person_id`, `attendance_work_date`, `attendance_slot`),
   KEY `idx_attendance_created_at` (`created_at`),
+  KEY `idx_attendance_leave_request` (`leave_request_id`),
   UNIQUE KEY `idx_attendance_scan_identity` (`person_id`, `event`, `point`, `method`, `device_time`),
   CONSTRAINT `fk_attendance_person_id` FOREIGN KEY (`person_id`) REFERENCES `persons` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -149,7 +153,16 @@ BEGIN
     INTO configured_morning_start, configured_morning_end, configured_afternoon_start, configured_afternoon_end, configured_morning_grace
     FROM settings ORDER BY id LIMIT 1;
 
-  IF TIME(NEW.device_time) < '03:00:00' THEN
+  IF NEW.event = 'leave' OR LOWER(COALESCE(NEW.method, '')) = 'leave-form' THEN
+    SET NEW.event = 'leave';
+    SET NEW.attendance_slot = 'leave';
+    IF NEW.attendance_work_date IS NULL AND NEW.device_time IS NOT NULL THEN
+      SET NEW.attendance_work_date = DATE(NEW.device_time);
+    END IF;
+    IF NEW.status IS NULL OR NEW.status = '' THEN
+      SET NEW.status = 'submitted a leave form.';
+    END IF;
+  ELSEIF TIME(NEW.device_time) < '03:00:00' THEN
     IF NEW.event = 'time-in' THEN
       SET NEW.attendance_slot = 'morning_time_in';
       SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time));
@@ -210,7 +223,16 @@ BEGIN
     INTO configured_morning_start, configured_morning_end, configured_afternoon_start, configured_afternoon_end, configured_morning_grace
     FROM settings ORDER BY id LIMIT 1;
 
-  IF TIME(NEW.device_time) < '03:00:00' THEN
+  IF NEW.event = 'leave' OR LOWER(COALESCE(NEW.method, '')) = 'leave-form' THEN
+    SET NEW.event = 'leave';
+    SET NEW.attendance_slot = 'leave';
+    IF NEW.attendance_work_date IS NULL AND NEW.device_time IS NOT NULL THEN
+      SET NEW.attendance_work_date = DATE(NEW.device_time);
+    END IF;
+    IF NEW.status IS NULL OR NEW.status = '' THEN
+      SET NEW.status = 'submitted a leave form.';
+    END IF;
+  ELSEIF TIME(NEW.device_time) < '03:00:00' THEN
     IF NEW.event = 'time-in' THEN
       SET NEW.attendance_slot = 'morning_time_in';
       SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time));
@@ -638,6 +660,38 @@ CREATE TABLE IF NOT EXISTS `thirteenth_month_payouts` (
   UNIQUE KEY `unique_thirteenth_month_person_year` (`person_id`, `year`),
   KEY `idx_thirteenth_month_year` (`year`),
   CONSTRAINT `fk_thirteenth_month_person` FOREIGN KEY (`person_id`) REFERENCES `persons` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 13C. TABLE: leave_requests (Employee Absence / Leave Request Forms)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `leave_requests` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `person_id` VARCHAR(191) NOT NULL,
+  `employee_name` VARCHAR(255) NOT NULL,
+  `department` VARCHAR(255) NULL,
+  `manager_name` VARCHAR(255) NULL,
+  `leave_type` VARCHAR(64) NOT NULL,
+  `other_leave_type` VARCHAR(120) NULL,
+  `start_date` DATE NOT NULL,
+  `end_date` DATE NOT NULL,
+  `duration_type` VARCHAR(32) NOT NULL DEFAULT 'full_day',
+  `total_days` DECIMAL(5, 2) NOT NULL DEFAULT 1.00,
+  `reason` TEXT NOT NULL,
+  `contact_number` VARCHAR(64) NULL,
+  `employee_signature` LONGTEXT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'submitted',
+  `admin_remarks` TEXT NULL,
+  `manager_signature` LONGTEXT NULL,
+  `reviewed_by` VARCHAR(255) NULL,
+  `reviewed_at` DATETIME NULL,
+  `submitted_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `archived` TINYINT(1) NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  KEY `idx_leave_person_dates` (`person_id`, `start_date`, `end_date`),
+  KEY `idx_leave_status_submitted` (`status`, `submitted_at`),
+  KEY `idx_leave_dates` (`start_date`, `end_date`),
+  CONSTRAINT `fk_leave_requests_person_id` FOREIGN KEY (`person_id`) REFERENCES `persons` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;

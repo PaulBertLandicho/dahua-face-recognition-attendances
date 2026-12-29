@@ -277,6 +277,80 @@ const mockPool = {
       else db.email_notification_logs.push(row);
       return [{ affectedRows: 1 }];
     }
+    if (ql.startsWith("select status, count(*) as cnt from email_notification_logs")) {
+      let rows = [...db.email_notification_logs];
+      let pIdx = 0;
+      const inStatusMatch = ql.match(/status in \(([^)]+)\)/);
+      if (inStatusMatch) {
+        const count = inStatusMatch[1].split("?").length - 1;
+        const vals = params.slice(pIdx, pIdx + count).map((s) => String(s).toLowerCase());
+        pIdx += count;
+        rows = rows.filter((l) => vals.includes(String(l.status || "").toLowerCase()));
+      }
+      const inTypeMatch = ql.match(/notification_type in \(([^)]+)\)/);
+      if (inTypeMatch) {
+        const count = inTypeMatch[1].split("?").length - 1;
+        const vals = params.slice(pIdx, pIdx + count).map((t) => String(t).toLowerCase());
+        pIdx += count;
+        rows = rows.filter((l) => vals.includes(String(l.notification_type || "").toLowerCase()));
+      }
+      if (ql.includes("sent_at < date_sub")) {
+        pIdx += 1;
+      }
+      if (ql.includes("work_date >= ?")) {
+        const df = String(params[pIdx++]);
+        rows = rows.filter((l) => String(l.work_date).slice(0, 10) >= df);
+      }
+      if (ql.includes("work_date <= ?")) {
+        const dt = String(params[pIdx++]);
+        rows = rows.filter((l) => String(l.work_date).slice(0, 10) <= dt);
+      }
+      const counts = new Map();
+      for (const r of rows) {
+        const st = String(r.status || "").toLowerCase();
+        counts.set(st, (counts.get(st) || 0) + 1);
+      }
+      return [Array.from(counts.entries()).map(([status, cnt]) => ({ status, cnt }))];
+    }
+    if (ql.startsWith("delete from email_notification_logs where id = ?")) {
+      const targetId = Number(params[0]);
+      const before = db.email_notification_logs.length;
+      db.email_notification_logs = db.email_notification_logs.filter((l) => Number(l.id) !== targetId);
+      return [{ affectedRows: before - db.email_notification_logs.length }];
+    }
+    if (ql.startsWith("delete from email_notification_logs")) {
+      let pIdx = 0;
+      const inStatusMatch = ql.match(/status in \(([^)]+)\)/);
+      let statusVals = null;
+      if (inStatusMatch) {
+        const count = inStatusMatch[1].split("?").length - 1;
+        statusVals = params.slice(pIdx, pIdx + count).map((s) => String(s).toLowerCase());
+        pIdx += count;
+      }
+      const inTypeMatch = ql.match(/notification_type in \(([^)]+)\)/);
+      let typeVals = null;
+      if (inTypeMatch) {
+        const count = inTypeMatch[1].split("?").length - 1;
+        typeVals = params.slice(pIdx, pIdx + count).map((t) => String(t).toLowerCase());
+        pIdx += count;
+      }
+      if (ql.includes("sent_at < date_sub")) {
+        pIdx += 1;
+      }
+      const dateFrom = ql.includes("work_date >= ?") ? String(params[pIdx++]) : null;
+      const dateTo = ql.includes("work_date <= ?") ? String(params[pIdx++]) : null;
+
+      const before = db.email_notification_logs.length;
+      db.email_notification_logs = db.email_notification_logs.filter((l) => {
+        const matchStatus = !statusVals || statusVals.includes(String(l.status || "").toLowerCase());
+        const matchType = !typeVals || typeVals.includes(String(l.notification_type || "").toLowerCase());
+        const wd = String(l.work_date || "").slice(0, 10);
+        const matchFrom = !dateFrom || wd >= dateFrom;
+        const matchTo = !dateTo || wd <= dateTo;
+        return !(matchStatus && matchType && matchFrom && matchTo);
+      });
+      return [{ affectedRows: before - db.email_notification_logs.length }];
+    }
     if (ql.includes("select count(*) as total from email_notification_logs")) {
       return [[{ total: db.email_notification_logs.length }]];
     }
@@ -621,5 +695,83 @@ describe("Automated Missing Punch Email Notifications (Resend API)", () => {
     });
     assert.deepEqual(insideOut.checks.map((c) => c.checkType), ["missing_out"]);
     assert.equal(insideOut.checks[0].workDate, "2026-12-16");
+  });
+
+  it("supports deleting individual and bulk notification delivery history logs", async () => {
+    db.email_notification_logs = [
+      { id: 10, work_date: "2026-12-16", notification_type: "missing_time_in", target_person_name: "Richard", recipient_email: "richard@gmail.com", status: "sent", sent_at: "2026-12-16 08:00:00" },
+      { id: 11, work_date: "2026-12-16", notification_type: "missing_time_in", target_person_name: "Roy", recipient_email: "(none)", status: "skipped", sent_at: "2026-12-16 08:00:01" },
+      { id: 12, work_date: "2026-12-16", notification_type: "missing_time_out", target_person_name: "Rodel", recipient_email: "(none)", status: "skipped", sent_at: "2026-12-16 08:00:02" },
+    ];
+
+    // Unauthenticated delete is rejected
+    const unauth = await requestJson("DELETE", "/api/notifications/logs/10");
+    assert.equal(unauth.status, 401);
+
+    // Invalid ID returns 400
+    const badId = await requestJson("DELETE", "/api/notifications/logs/abc", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(badId.status, 400);
+
+    // Delete single entry
+    const delOne = await requestJson("DELETE", "/api/notifications/logs/10", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delOne.status, 200);
+    assert.equal(delOne.body.deletedId, 10);
+    assert.equal(delOne.body.deletedCount, 1);
+    assert.equal(db.email_notification_logs.length, 2);
+
+    // Deleting already-removed entry returns 404
+    const notFound = await requestJson("DELETE", "/api/notifications/logs/10", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(notFound.status, 404);
+
+    // Invalid status filter returns 400
+    const badStatus = await requestJson("DELETE", "/api/notifications/logs?status=bogus", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(badStatus.status, 400);
+
+    // Invalid date range returns 400
+    const badRange = await requestJson(
+      "GET",
+      "/api/notifications/logs/delete-preview?dateFrom=2026-12-20&dateTo=2026-12-10",
+      { headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    assert.equal(badRange.status, 400);
+
+    // Delete preview returns accurate total + breakdown for customized filters
+    const previewRes = await requestJson(
+      "GET",
+      "/api/notifications/logs/delete-preview?statuses=skipped&types=missing_time_in",
+      { headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.body.total, 1);
+    assert.equal(previewRes.body.breakdown.skipped, 1);
+    assert.equal(previewRes.body.breakdown.sent, 0);
+
+    // Bulk delete by customized status + type
+    const delFiltered = await requestJson(
+      "DELETE",
+      "/api/notifications/logs?statuses=skipped&types=missing_time_in",
+      { headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    assert.equal(delFiltered.status, 200);
+    assert.equal(delFiltered.body.deletedCount, 1);
+    assert.equal(db.email_notification_logs.length, 1);
+    assert.equal(db.email_notification_logs[0].id, 12);
+
+    // Bulk delete remaining skipped logs
+    const delSkipped = await requestJson("DELETE", "/api/notifications/logs?status=skipped", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delSkipped.status, 200);
+    assert.equal(delSkipped.body.deletedCount, 1);
+    assert.equal(delSkipped.body.status, "skipped");
+    assert.equal(db.email_notification_logs.length, 0);
   });
 });

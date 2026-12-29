@@ -169,6 +169,14 @@ export function determineAttendanceStatus(
 }
 
 export function getAttendanceStatus(record, settings = {}, departmentRates = []) {
+  if (
+    String(record?.event || "").trim().toLowerCase() === "leave" ||
+    String(record?.method || "").trim().toLowerCase() === "leave-form" ||
+    String(record?.status || "").trim().toLowerCase() === "submitted a leave form."
+  ) {
+    return "submitted a leave form.";
+  }
+
   const deviceDate = new Date(record?.device_time);
   const isValidDate = !Number.isNaN(deviceDate.getTime());
 

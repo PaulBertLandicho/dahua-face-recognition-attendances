@@ -21,6 +21,7 @@ const db = {
   holidays: [],
   payroll_periods: [],
   expenses: [],
+  leave_requests: [],
 };
 
 const queryLog = [];
@@ -181,6 +182,37 @@ function resetDb() {
     { id: 1, person_id: "1", period: "2026-12-01_to_2026-12-15", item_name: "Coffee", amount: 50, expense_date: "2026-12-05" },
     { id: 2, person_id: "1", period: "2026-11-16_to_2026-11-30", item_name: "Uniform", amount: 250, expense_date: "2026-11-20" },
   ];
+
+  db.leave_requests = [
+    {
+      id: 101,
+      person_id: "1",
+      employee_name: "Alice Reyes",
+      department: "IT-STAFF",
+      leave_type: "Sick",
+      other_leave_type: null,
+      start_date: "2026-12-11",
+      end_date: "2026-12-11",
+      duration_type: "full_day",
+      total_days: 1,
+      status: "approved",
+      archived: 0,
+    },
+    {
+      id: 102,
+      person_id: "2",
+      employee_name: "Bob Santos",
+      department: "UTILITY",
+      leave_type: "Vacation",
+      other_leave_type: null,
+      start_date: "2026-12-12",
+      end_date: "2026-12-12",
+      duration_type: "full_day",
+      total_days: 1,
+      status: "submitted", // NOT approved -> must not appear in payroll approvedLeaves
+      archived: 0,
+    },
+  ];
 }
 
 const mockPool = {
@@ -236,6 +268,18 @@ const mockPool = {
     if (/FROM holidays WHERE date >= \? AND date <= \?/i.test(normalized)) {
       const [s, e] = params;
       return [db.holidays.filter((h) => h.date >= s && h.date <= e)];
+    }
+
+    if (/FROM leave_requests/i.test(normalized) && /start_date <= \? AND end_date >= \?/i.test(normalized)) {
+      const [endDate, startDate] = params;
+      const rows = (db.leave_requests || []).filter(
+        (lr) =>
+          !lr.archived &&
+          String(lr.status || "").toLowerCase() === "approved" &&
+          lr.start_date <= endDate &&
+          lr.end_date >= startDate
+      );
+      return [rows];
     }
 
     if (/^SELECT \* FROM holidays/i.test(normalized)) {
@@ -421,6 +465,10 @@ describe("Payroll lazy loading endpoints", () => {
     assert.equal(res.body.payrollPeriods[0].period, "2026-12-01_to_2026-12-15");
     assert.equal(res.body.expenses.length, 1);
     assert.equal(res.body.expenses[0].item_name, "Coffee");
+    // Only approved leave inside Dec 1-15 is returned (pending/submitted leaves excluded!)
+    assert.equal(res.body.approvedLeaves.length, 1);
+    assert.equal(res.body.approvedLeaves[0].id, 101);
+    assert.equal(res.body.approvedLeaves[0].leave_type, "Sick");
     // Meta persons omit registration_photo
     assert.ok(res.body.meta);
     assert.equal(res.body.meta.persons.length, 3);

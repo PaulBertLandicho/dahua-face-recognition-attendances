@@ -31,10 +31,13 @@ import { checkIsMobileDevice } from "./utils/deviceUtils";
 // Route-level code splitting (React.lazy) — each page bundle loads on demand
 const DefaultLanding = lazy(() => import("./CameraAttendance/DefaultLanding"));
 const UserAttendanceScanner = lazy(() => import("./CameraAttendance/UserAttendanceScanner"));
+const EmployeeLeaveForm = lazy(() => import("./LeaveForm/EmployeeLeaveForm"));
 const AdminLogin = lazy(() => import("./AdminPage/AdminLogin"));
 const Dashboard = lazy(() => import("./AdminPage/Dashboard"));
 const AttendanceTable = lazy(() => import("./AdminPage/AttendanceTable"));
+const AttendanceSummary = lazy(() => import("./AdminPage/AttendanceSummary"));
 const FieldAttendanceTable = lazy(() => import("./AdminPage/FieldAttendanceTable"));
+const LeaveRequestsPage = lazy(() => import("./AdminPage/LeaveRequestsPage"));
 const PayrollPage = lazy(() => import("./AdminPage/PayrollPage"));
 const ThirteenthMonthPage = lazy(() => import("./AdminPage/ThirteenthMonthPage"));
 const PersonsTable = lazy(() => import("./AdminPage/PersonsTable"));
@@ -200,6 +203,10 @@ function App() {
             element={<UserAttendanceScanner />}
           />
           <Route
+            path="/leave"
+            element={<EmployeeLeaveForm />}
+          />
+          <Route
             path="/staff-login"
             element={
               <div className="max-w-[900px] mx-auto">
@@ -360,6 +367,26 @@ function App() {
             }
           />
           <Route
+            path="/admin/attendance-summary"
+            element={
+              <ProtectedRoute session={session} allowedRoles={STAFF_ROLES}>
+                <div className="flex min-h-screen w-full bg-white">
+                  <AdminSidebar
+                    role={currentRole}
+                    onLogout={async () => {
+                      await supabase.auth.signOut();
+                      localStorage.removeItem("sb-session");
+                      window.location.href = "/admin";
+                    }}
+                  />
+                  <div className={`flex-1 min-w-0 pt-4 pb-8 px-6 lg:px-8 bg-white ${isMobile ? "ml-0" : "ml-[295px]"}`}>
+                    <AttendanceSummary />
+                  </div>
+                </div>
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/admin/field-attendance"
             element={
               <ProtectedRoute session={session} allowedRoles={STAFF_ROLES}>
@@ -374,6 +401,26 @@ function App() {
                   />
                   <div className={`flex-1 pt-4 pb-8 px-6 lg:px-8 bg-white ${isMobile ? "ml-0" : "ml-[295px]"}`}>
                     <FieldAttendanceTable />
+                  </div>
+                </div>
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/admin/leave-requests"
+            element={
+              <ProtectedRoute session={session} allowedRoles={STAFF_ROLES}>
+                <div className="flex min-h-screen bg-white">
+                  <AdminSidebar
+                    role={currentRole}
+                    onLogout={async () => {
+                      await supabase.auth.signOut();
+                      localStorage.removeItem("sb-session");
+                      window.location.href = "/admin";
+                    }}
+                  />
+                  <div className={`flex-1 pt-4 pb-8 px-6 lg:px-8 bg-white ${isMobile ? "ml-0" : "ml-[295px]"}`}>
+                    <LeaveRequestsPage />
                   </div>
                 </div>
               </ProtectedRoute>

@@ -19,7 +19,10 @@ import {
   FiMapPin,
   FiList,
   FiCalendar,
+  FiFileText,
 } from "react-icons/fi";
+import { fetchAdminLeaveRequestById, updateLeaveRequestStatus } from "../utils/leaveApi";
+import LeavePdfModal from "./LeaveModals/LeavePdfModal";
 
 function getLocalTodayKey() {
   const now = new Date();
@@ -43,6 +46,7 @@ export default function AttendanceTable() {
   const [persons, setPersons] = useState([]);
   const [departmentRates, setDepartmentRates] = useState([]);
   const [photoModal, setPhotoModal] = useState({ visible: false, src: "", title: "" });
+  const [leavePdfModal, setLeavePdfModal] = useState({ open: false, leaveRequest: null, updating: false });
   const { setLoading } = useLoading();
   const [settings, setSettings] = useState(null);
   const [error, setError] = useState(null);
@@ -305,6 +309,56 @@ export default function AttendanceTable() {
     setPhotoModal({ visible: false, src: "", title: "" });
   }
 
+  const handleOpenLeavePdf = async (row) => {
+    if (!row?.leave_request_id) {
+      showToast("No linked leave form PDF found for this row.", "warning");
+      return;
+    }
+    try {
+      const res = await fetchAdminLeaveRequestById(row.leave_request_id);
+      if (!res?.data) throw new Error("Leave form not found.");
+      setLeavePdfModal({ open: true, leaveRequest: res.data, updating: false });
+    } catch (err) {
+      showToast(err?.message || "Failed to load leave form PDF.", "error");
+    }
+  };
+
+  const handleLeavePdfStatusChange = async (leaveRow, nextStatus, remarks, managerSignature) => {
+    setLeavePdfModal((prev) => ({ ...prev, updating: true }));
+    try {
+      const res = await updateLeaveRequestStatus(leaveRow.id, {
+        status: nextStatus,
+        admin_remarks: remarks,
+        manager_signature: managerSignature,
+      });
+      setLeavePdfModal((prev) => ({
+        ...prev,
+        leaveRequest: res?.data ? { ...prev.leaveRequest, ...res.data } : prev.leaveRequest,
+        updating: false,
+      }));
+      const emailNotif = res?.emailNotification;
+      const baseMsg =
+        nextStatus === "approved"
+          ? "Leave request approved!"
+          : nextStatus === "rejected"
+          ? "Leave request rejected & attendance entry archived."
+          : "Leave request status updated.";
+      if (emailNotif?.status === "sent") {
+        showToast(`${baseMsg} Gmail sent to ${emailNotif.recipientEmail}.`, "success");
+      } else if (emailNotif?.status === "skipped") {
+        showToast(`${baseMsg} (Email skipped — no Gmail on file in Persons.)`, "info");
+      } else if (emailNotif?.status === "failed") {
+        showToast(`${baseMsg} Email failed: ${emailNotif.error || "Resend error"}`, "warning");
+      } else {
+        showToast(baseMsg);
+      }
+      fetchAttendancePageData(currentPage, { silent: true });
+    } catch (err) {
+      setLeavePdfModal((prev) => ({ ...prev, updating: false }));
+      showToast(err?.message || "Failed to update leave status.", "error");
+    }
+  };
+
   useEffect(() => {
     if (!photoModal.visible) return;
     function onKey(e) {
@@ -452,10 +506,18 @@ export default function AttendanceTable() {
 
       const updatedStatus = determineAttendanceStatus(hhmm, event, currentSettings || {}, false);
 
-      const { error } = await supabase
+      let { error } = await supabase
         .from("attendance")
-        .update({ device_time: updatedTime, event, status: updatedStatus })
+        .update({ device_time: updatedTime, event, status: updatedStatus, manually_edited: 1 })
         .eq("id", rec.id);
+
+      if (error && String(error.message || "").includes("manually_edited")) {
+        const retryRes = await supabase
+          .from("attendance")
+          .update({ device_time: updatedTime, event, status: updatedStatus })
+          .eq("id", rec.id);
+        error = retryRes.error;
+      }
 
       if (error) {
         Swal.fire({
@@ -891,6 +953,7 @@ export default function AttendanceTable() {
             <option value="late">late</option>
             <option value="early-out">early-out</option>
             <option value="overtime">overtime</option>
+            <option value="submitted a leave form.">submitted a leave form.</option>
           </select>
           <select
             value={departmentFilter}
@@ -913,6 +976,7 @@ export default function AttendanceTable() {
             <option value="face">face</option>
             <option value="field-site">field-site</option>
             <option value="admin-entry">admin-entry</option>
+            <option value="leave-form">leave-form</option>
           </select>
           <input
             type="date"
@@ -1104,7 +1168,12 @@ export default function AttendanceTable() {
                           }
                         }
                         if (col.key === "work_hours") {
-                          if (!settings) {
+                          if (
+                            String(row.event || "").toLowerCase() === "leave" ||
+                            String(row.method || "").toLowerCase() === "leave-form"
+                          ) {
+                            value = "Leave Form";
+                          } else if (!settings) {
                             value = "N/A";
                           } else {
                             let label = "";
@@ -1151,6 +1220,8 @@ export default function AttendanceTable() {
                             badgeClass = "bg-orange-50 text-orange-600 border border-orange-200";
                           } else if (lowerVal === "overtime") {
                             badgeClass = "bg-[#97D7FF] text-white border border-[#97D7FF]";
+                          } else if (lowerVal === "submitted a leave form.") {
+                            badgeClass = "bg-indigo-50 text-indigo-700 border border-indigo-200";
                           }
 
                           return (
@@ -1204,7 +1275,35 @@ export default function AttendanceTable() {
                       
                       <td className="py-[13px] px-3.5 border-b border-[#edf2ee] align-middle text-[#2c382d]">
                         <div className="flex flex-row gap-2 flex-nowrap items-center justify-start">
-                          {!row.archived ? (
+                          {String(row.event || "").toLowerCase() === "leave" ||
+                          String(row.method || "").toLowerCase() === "leave-form" ? (
+                            <>
+                              {row.leave_request_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenLeavePdf(row)}
+                                  className="py-1.5 px-2.5 rounded-md border-none text-xs font-semibold cursor-pointer inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white tracking-[0.01em] whitespace-nowrap outline-none focus:outline-none"
+                                >
+                                  <FiFileText /> View Leave PDF
+                                </button>
+                              )}
+                              {!row.archived ? (
+                                <button
+                                  onClick={() => handleArchive(row)}
+                                  className="py-1.5 px-2.5 rounded-md border border-gray-300 text-xs font-semibold cursor-pointer inline-flex items-center gap-1 bg-white text-[#2c382d] tracking-[0.01em] whitespace-nowrap outline-none focus:outline-none"
+                                >
+                                  {Icons.archive} Archive
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => handleRestore(row)}
+                                  className="py-1.5 px-2.5 rounded-md border-none text-xs font-semibold cursor-pointer inline-flex items-center gap-1 bg-[#237227] hover:bg-[#1a5a1d] text-white tracking-[0.01em] whitespace-nowrap outline-none focus:outline-none"
+                                >
+                                  {Icons.restore} Restore
+                                </button>
+                              )}
+                            </>
+                          ) : !row.archived ? (
                             <>
                               <button
                                 onClick={() => handleEdit(row)}
@@ -1297,6 +1396,15 @@ export default function AttendanceTable() {
         </div>
       </div>
       
+      {/* Leave Form PDF Modal */}
+      <LeavePdfModal
+        open={leavePdfModal.open}
+        leaveRequest={leavePdfModal.leaveRequest}
+        updatingStatus={leavePdfModal.updating}
+        onClose={() => setLeavePdfModal({ open: false, leaveRequest: null, updating: false })}
+        onStatusChange={handleLeavePdfStatusChange}
+      />
+
       {/* Photo modal */}
       {photoModal.visible && (
         <div

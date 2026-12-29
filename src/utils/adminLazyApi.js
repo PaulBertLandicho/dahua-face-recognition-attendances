@@ -598,6 +598,76 @@ export async function fetchEmailNotificationLogs(
   );
 }
 
+function buildNotificationLogDeleteParams({
+  status = "",
+  statuses = [],
+  types = [],
+  olderThanDays = "",
+  dateFrom = "",
+  dateTo = "",
+} = {}) {
+  const params = {};
+  const normalizedStatuses = Array.isArray(statuses)
+    ? statuses.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  const singleStatus = String(status || "").trim().toLowerCase();
+
+  if (normalizedStatuses.length > 0) {
+    params.statuses = normalizedStatuses.join(",");
+  } else if (singleStatus) {
+    params.status = singleStatus;
+  }
+
+  const normalizedTypes = Array.isArray(types)
+    ? types.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (normalizedTypes.length > 0) {
+    params.types = normalizedTypes.join(",");
+  }
+
+  if (olderThanDays !== "" && olderThanDays !== null && olderThanDays !== undefined) {
+    params.olderThanDays = String(olderThanDays).trim();
+  }
+  if (dateFrom) params.dateFrom = String(dateFrom).trim();
+  if (dateTo) params.dateTo = String(dateTo).trim();
+  return params;
+}
+
+export async function previewDeleteEmailNotificationLogs(
+  filters = {},
+  { signal } = {}
+) {
+  return requestAdminJson(
+    "/api/notifications/logs/delete-preview",
+    buildNotificationLogDeleteParams(filters),
+    { signal }
+  );
+}
+
+export async function deleteEmailNotificationLog(id, { signal } = {}) {
+  return mutateAdminJson(
+    "DELETE",
+    `/api/notifications/logs/${encodeURIComponent(id)}`,
+    {},
+    { signal }
+  );
+}
+
+export async function clearEmailNotificationLogs(
+  filters = {},
+  { signal } = {}
+) {
+  const params = buildNotificationLogDeleteParams(filters);
+  const search = new URLSearchParams(params).toString();
+  const qs = search ? `?${search}` : "";
+  return mutateAdminJson(
+    "DELETE",
+    `/api/notifications/logs${qs}`,
+    params,
+    { signal }
+  );
+}
+
 export async function sendTestNotificationEmail(recipientEmail, { signal } = {}) {
   return mutateAdminJson(
     "POST",

@@ -282,6 +282,9 @@ export default function Dashboard() {
 
     (attendance || []).forEach((a) => {
       try {
+        const ev = String(a.event || "").trim().toLowerCase();
+        const method = String(a.method || "").trim().toLowerCase();
+        if (ev === "leave" || method === "leave-form") return;
         const d = new Date(a.device_time);
         if (d >= start && d <= end && a.person_id) {
           const minutes = d.getHours() * 60 + d.getMinutes();

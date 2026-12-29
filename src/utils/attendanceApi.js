@@ -9,6 +9,10 @@ import {
 } from "./authSession";
 import { supabase } from "../mysqlClient";
 import { attendanceTimestamp } from "./attendanceTime";
+import {
+  resolveSummaryPeriodRange,
+  computeAttendanceSummaryClient,
+} from "./attendanceSummaryCalc";
 
 function buildQueryString(params = {}) {
   const sp = new URLSearchParams();
@@ -594,6 +598,128 @@ export async function fetchFieldAttendanceExport(params = {}, options = {}) {
   } catch (err) {
     if (isEndpointNotFoundError(err)) {
       return fallbackFieldAttendancePage({ ...params, export: true });
+    }
+    throw err;
+  }
+}
+
+async function fallbackAttendanceSummary(params = {}, { includeBreakdown = false } = {}) {
+  const range = resolveSummaryPeriodRange({
+    mode: params.mode,
+    year: params.year,
+    month: params.month,
+  });
+  const targetPersonId = params.personId ? String(params.personId).trim() : null;
+
+  let personsQuery = supabase
+    .from("persons")
+    .select("id, name, department, role, archived")
+    .order("name", { ascending: true });
+  if (targetPersonId) {
+    personsQuery = personsQuery.eq("id", targetPersonId);
+  }
+
+  let attQuery = supabase
+    .from("attendance")
+    .select(
+      "id, person_id, name, department, event, method, device_time, attendance_work_date, status, ot_status, archived"
+    )
+    .gte("device_time", `${range.startDate} 00:00:00`)
+    .lte("device_time", `${range.nextDayAfterEnd} 03:00:00`)
+    .order("device_time", { ascending: true });
+  if (targetPersonId) {
+    attQuery = attQuery.eq("person_id", targetPersonId);
+  }
+
+  const [
+    personsRes,
+    attRes,
+    deptRatesRes,
+    settingsRes,
+    holidaysRes,
+    payrollRes,
+    leavesRes,
+  ] = await Promise.all([
+    personsQuery,
+    attQuery,
+    supabase
+      .from("department_rates")
+      .select(
+        "department, has_custom_workhours, morning_start, morning_end, afternoon_start, afternoon_end, on_time_until"
+      ),
+    supabase.from("settings").select("*").eq("id", 1).maybeSingle(),
+    supabase
+      .from("holidays")
+      .select("date, type, department, description")
+      .gte("date", range.startDate)
+      .lte("date", range.endDate),
+    supabase
+      .from("payroll_periods")
+      .select("person_id, period, waive_early_in, waive_overtime"),
+    requestAttendanceJson("/api/leave-requests", {
+      status: "approved",
+      page: 1,
+      pageSize: 1000,
+    }).catch(() => ({ data: [] })),
+  ]);
+
+  if (personsRes.error) throw new Error(personsRes.error.message || "Failed to load employees.");
+  if (attRes.error) throw new Error(attRes.error.message || "Failed to load attendance.");
+
+  const summary = computeAttendanceSummaryClient({
+    mode: range.mode,
+    year: range.year,
+    month: range.month,
+    todayYmd: range.todayYmd,
+    persons: personsRes.data || [],
+    attendanceRows: attRes.data || [],
+    approvedLeaves: Array.isArray(leavesRes?.data) ? leavesRes.data : [],
+    holidays: holidaysRes.data || [],
+    departmentRates: deptRatesRes.data || [],
+    settings: settingsRes.data || {},
+    payrollPeriods: payrollRes.data || [],
+    search: params.search || "",
+    department: params.department || "",
+    personId: targetPersonId,
+    includeBreakdown,
+  });
+
+  if (includeBreakdown) {
+    return {
+      period: summary.period,
+      employee: summary.rows[0] || null,
+    };
+  }
+
+  const currentYear = Number(range.todayYmd.slice(0, 4));
+  const minY = Math.min(currentYear, range.year, 2025);
+  const maxY = Math.max(currentYear, range.year);
+  const availableYears = [];
+  for (let y = maxY; y >= minY; y -= 1) availableYears.push(y);
+
+  return {
+    ...summary,
+    availableYears,
+  };
+}
+
+export async function fetchAttendanceSummary(params = {}, options = {}) {
+  try {
+    return await requestAttendanceJson("/api/attendance/summary", params, options);
+  } catch (err) {
+    if (isEndpointNotFoundError(err)) {
+      return fallbackAttendanceSummary(params, { includeBreakdown: false });
+    }
+    throw err;
+  }
+}
+
+export async function fetchAttendanceSummaryBreakdown(params = {}, options = {}) {
+  try {
+    return await requestAttendanceJson("/api/attendance/summary/breakdown", params, options);
+  } catch (err) {
+    if (isEndpointNotFoundError(err)) {
+      return fallbackAttendanceSummary(params, { includeBreakdown: true });
     }
     throw err;
   }

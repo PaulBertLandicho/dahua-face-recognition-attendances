@@ -19,7 +19,12 @@ export function getDetailedAttendance(attendance, personId, settings = {}, depar
   // Group attendance by date
   const byDate = {};
   attendance
-    .filter((r) => String(r.person_id) === String(personId))
+    .filter((r) => {
+      if (String(r.person_id) !== String(personId)) return false;
+      const ev = String(r.event || "").trim().toLowerCase();
+      const method = String(r.method || "").trim().toLowerCase();
+      return ev !== "leave" && method !== "leave-form";
+    })
     .forEach((r) => {
       const dt = new Date(r.device_time);
       if (isNaN(dt.getTime())) return;

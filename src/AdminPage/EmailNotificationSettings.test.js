@@ -5,6 +5,9 @@ import {
   fetchEmailNotificationSettings,
   saveEmailNotificationSettings,
   fetchEmailNotificationLogs,
+  previewDeleteEmailNotificationLogs,
+  deleteEmailNotificationLog,
+  clearEmailNotificationLogs,
   previewMissingPunchNotifications,
 } from "../utils/adminLazyApi";
 
@@ -12,6 +15,9 @@ jest.mock("../utils/adminLazyApi", () => ({
   fetchEmailNotificationSettings: jest.fn(),
   saveEmailNotificationSettings: jest.fn(),
   fetchEmailNotificationLogs: jest.fn(),
+  previewDeleteEmailNotificationLogs: jest.fn(),
+  deleteEmailNotificationLog: jest.fn(),
+  clearEmailNotificationLogs: jest.fn(),
   sendTestNotificationEmail: jest.fn(),
   previewMissingPunchNotifications: jest.fn(),
   runMissingPunchNotifications: jest.fn(),
@@ -66,6 +72,12 @@ describe("EmailNotificationSettings", () => {
     });
 
     saveEmailNotificationSettings.mockResolvedValue({ success: true });
+    previewDeleteEmailNotificationLogs.mockResolvedValue({
+      total: 3,
+      breakdown: { sent: 1, failed: 0, skipped: 2 },
+    });
+    deleteEmailNotificationLog.mockResolvedValue({ success: true, deletedId: 1, deletedCount: 1 });
+    clearEmailNotificationLogs.mockResolvedValue({ success: true, deletedCount: 2, status: "skipped" });
     previewMissingPunchNotifications.mockResolvedValue({
       dryRun: true,
       checks: [
@@ -103,6 +115,44 @@ describe("EmailNotificationSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save Notification Settings/i }));
     await waitFor(() => {
       expect(saveEmailNotificationSettings).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  test("deletes an individual log entry and supports customized bulk delete history modal", async () => {
+    render(<EmailNotificationSettings />);
+
+    expect(await screen.findByText("re_12345")).toBeInTheDocument();
+
+    // Single-row custom modal delete
+    fireEvent.click(screen.getByRole("button", { name: /Delete notification log 1/i }));
+    expect(await screen.findByText(/Delete Notification Log\?/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Delete Log/i }));
+    await waitFor(() => {
+      expect(deleteEmailNotificationLog).toHaveBeenCalledWith(1);
+    });
+
+    // Customized bulk delete modal
+    fireEvent.click(screen.getByRole("button", { name: /Delete History/i }));
+    expect(await screen.findByText(/Delete Notification History/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(previewDeleteEmailNotificationLogs).toHaveBeenCalled();
+    });
+
+    // Select "Skipped Only" preset and confirm delete
+    fireEvent.click(screen.getByRole("button", { name: /Skipped Only/i }));
+    await waitFor(() => {
+      expect(previewDeleteEmailNotificationLogs).toHaveBeenLastCalledWith(
+        { statuses: ["skipped"], types: [] },
+        expect.any(Object)
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete 3 Records/i }));
+    await waitFor(() => {
+      expect(clearEmailNotificationLogs).toHaveBeenCalledWith({
+        statuses: ["skipped"],
+        types: [],
+      });
     });
   });
 });

@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback } from "react";
+import { createPortal } from "react-dom";
 import Swal from "sweetalert2";
 import {
   FiMail,
@@ -12,11 +13,19 @@ import {
   FiCopy,
   FiTerminal,
   FiUsers,
+  FiTrash2,
+  FiX,
+  FiFilter,
+  FiCalendar,
+  FiSliders,
 } from "react-icons/fi";
 import {
   fetchEmailNotificationSettings,
   saveEmailNotificationSettings,
   fetchEmailNotificationLogs,
+  previewDeleteEmailNotificationLogs,
+  deleteEmailNotificationLog,
+  clearEmailNotificationLogs,
   sendTestNotificationEmail,
   previewMissingPunchNotifications,
   runMissingPunchNotifications,
@@ -71,6 +80,9 @@ const TYPE_LABELS = {
   missing_time_out: { label: "Missing Time-Out", cls: "bg-red-50 text-red-700 border-red-200" },
   admin_digest_in: { label: "Admin Digest (In)", cls: "bg-blue-50 text-blue-700 border-blue-200" },
   admin_digest_out: { label: "Admin Digest (Out)", cls: "bg-purple-50 text-purple-700 border-purple-200" },
+  leave_submitted: { label: "Leave Submitted", cls: "bg-indigo-50 text-indigo-700 border-indigo-200" },
+  leave_approved: { label: "Leave Approved", cls: "bg-emerald-50 text-[#237227] border-emerald-200" },
+  leave_rejected: { label: "Leave Rejected", cls: "bg-red-50 text-red-700 border-red-200" },
   test: { label: "Test Email", cls: "bg-emerald-50 text-[#237227] border-emerald-200" },
 };
 
@@ -78,6 +90,20 @@ const STATUS_BADGES = {
   sent: "bg-emerald-50 text-[#237227] border-emerald-200",
   failed: "bg-red-50 text-red-700 border-red-200",
   skipped: "bg-gray-100 text-gray-600 border-gray-200",
+};
+
+const DELETE_STATUS_OPTIONS = [
+  { value: "sent", label: "Sent", dot: "bg-emerald-500", activeCls: "bg-emerald-50 text-[#237227] border-emerald-300 ring-1 ring-emerald-200" },
+  { value: "failed", label: "Failed", dot: "bg-rose-500", activeCls: "bg-rose-50 text-rose-700 border-rose-300 ring-1 ring-rose-200" },
+  { value: "skipped", label: "Skipped", dot: "bg-slate-400", activeCls: "bg-slate-100 text-slate-800 border-slate-300 ring-1 ring-slate-200" },
+];
+
+const DEFAULT_BULK_DELETE_FILTERS = {
+  statuses: [],
+  types: [],
+  dateMode: "all", // "all" | "older_7" | "older_30" | "custom"
+  dateFrom: "",
+  dateTo: "",
 };
 
 export default function EmailNotificationSettings() {
@@ -103,6 +129,17 @@ export default function EmailNotificationSettings() {
   const [logsTotalPages, setLogsTotalPages] = useState(1);
   const [logsTotal, setLogsTotal] = useState(0);
   const [statusFilter, setStatusFilter] = useState("");
+  const [deletingLogId, setDeletingLogId] = useState(null);
+  const [deleteTargetRow, setDeleteTargetRow] = useState(null);
+  const [clearingLogs, setClearingLogs] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteFilters, setBulkDeleteFilters] = useState(DEFAULT_BULK_DELETE_FILTERS);
+  const [bulkDeletePreview, setBulkDeletePreview] = useState({
+    loading: false,
+    total: 0,
+    breakdown: { sent: 0, failed: 0, skipped: 0 },
+    error: "",
+  });
 
   const showToast = (title, icon = "success") => {
     Swal.fire({
@@ -311,6 +348,193 @@ export default function EmailNotificationSettings() {
       Swal.fire("Run Failed", err.message || "Could not execute check.", "error");
     } finally {
       setRunningNow(false);
+    }
+  };
+
+  const buildBulkDeleteApiPayload = useCallback((f) => {
+    const payload = {
+      statuses: f.statuses || [],
+      types: f.types || [],
+    };
+    if (f.dateMode === "older_7") payload.olderThanDays = 7;
+    else if (f.dateMode === "older_30") payload.olderThanDays = 30;
+    else if (f.dateMode === "custom") {
+      if (f.dateFrom) payload.dateFrom = f.dateFrom;
+      if (f.dateTo) payload.dateTo = f.dateTo;
+    }
+    return payload;
+  }, []);
+
+  const isCustomDateRangeInvalid =
+    bulkDeleteFilters.dateMode === "custom" &&
+    Boolean(bulkDeleteFilters.dateFrom) &&
+    Boolean(bulkDeleteFilters.dateTo) &&
+    bulkDeleteFilters.dateTo < bulkDeleteFilters.dateFrom;
+
+  useEffect(() => {
+    if (!bulkDeleteOpen) return;
+    if (isCustomDateRangeInvalid) {
+      setBulkDeletePreview({
+        loading: false,
+        total: 0,
+        breakdown: { sent: 0, failed: 0, skipped: 0 },
+        error: "End date must be on or after start date.",
+      });
+      return;
+    }
+
+    let cancelled = false;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    setBulkDeletePreview((prev) => ({ ...prev, loading: true, error: "" }));
+
+    previewDeleteEmailNotificationLogs(
+      buildBulkDeleteApiPayload(bulkDeleteFilters),
+      controller ? { signal: controller.signal } : {}
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setBulkDeletePreview({
+          loading: false,
+          total: Number(res?.total || 0),
+          breakdown: {
+            sent: Number(res?.breakdown?.sent || 0),
+            failed: Number(res?.breakdown?.failed || 0),
+            skipped: Number(res?.breakdown?.skipped || 0),
+          },
+          error: "",
+        });
+      })
+      .catch((err) => {
+        if (cancelled || err?.name === "AbortError") return;
+        setBulkDeletePreview({
+          loading: false,
+          total: 0,
+          breakdown: { sent: 0, failed: 0, skipped: 0 },
+          error: err?.message || "Failed to calculate matching logs.",
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      if (controller) controller.abort();
+    };
+  }, [bulkDeleteOpen, bulkDeleteFilters, isCustomDateRangeInvalid, buildBulkDeleteApiPayload]);
+
+  useEffect(() => {
+    if (!bulkDeleteOpen && !deleteTargetRow) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        if (bulkDeleteOpen && !clearingLogs) setBulkDeleteOpen(false);
+        if (deleteTargetRow && !deletingLogId) setDeleteTargetRow(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [bulkDeleteOpen, clearingLogs, deleteTargetRow, deletingLogId]);
+
+  const handleDeleteLog = (row) => {
+    setDeleteTargetRow(row);
+  };
+
+  const confirmDeleteSingleLog = async () => {
+    if (!deleteTargetRow) return;
+    const row = deleteTargetRow;
+    setDeletingLogId(row.id);
+    try {
+      await deleteEmailNotificationLog(row.id);
+      setDeleteTargetRow(null);
+      showToast("Notification log deleted.", "success");
+      const nextPage = logs.length <= 1 && logsPage > 1 ? logsPage - 1 : logsPage;
+      if (nextPage !== logsPage) {
+        setLogsPage(nextPage);
+      } else {
+        await loadLogs(nextPage, statusFilter);
+      }
+    } catch (err) {
+      showToast(err.message || "Failed to delete notification log", "error");
+    } finally {
+      setDeletingLogId(null);
+    }
+  };
+
+  const openBulkDeleteModal = () => {
+    setBulkDeleteFilters({
+      ...DEFAULT_BULK_DELETE_FILTERS,
+      statuses: statusFilter ? [statusFilter] : [],
+    });
+    setBulkDeleteOpen(true);
+  };
+
+  const toggleBulkStatus = (statusVal) => {
+    setBulkDeleteFilters((prev) => {
+      const exists = prev.statuses.includes(statusVal);
+      const next = exists
+        ? prev.statuses.filter((s) => s !== statusVal)
+        : [...prev.statuses, statusVal];
+      return {
+        ...prev,
+        statuses: next.length === DELETE_STATUS_OPTIONS.length ? [] : next,
+      };
+    });
+  };
+
+  const toggleBulkType = (typeVal) => {
+    const allTypeKeys = Object.keys(TYPE_LABELS);
+    setBulkDeleteFilters((prev) => {
+      const exists = prev.types.includes(typeVal);
+      const next = exists
+        ? prev.types.filter((t) => t !== typeVal)
+        : [...prev.types, typeVal];
+      return {
+        ...prev,
+        types: next.length === allTypeKeys.length ? [] : next,
+      };
+    });
+  };
+
+  const applyBulkPreset = (presetKey) => {
+    if (presetKey === "all") {
+      setBulkDeleteFilters({ ...DEFAULT_BULK_DELETE_FILTERS });
+    } else if (presetKey === "skipped") {
+      setBulkDeleteFilters({ ...DEFAULT_BULK_DELETE_FILTERS, statuses: ["skipped"] });
+    } else if (presetKey === "failed_skipped") {
+      setBulkDeleteFilters({ ...DEFAULT_BULK_DELETE_FILTERS, statuses: ["failed", "skipped"] });
+    } else if (presetKey === "older_30") {
+      setBulkDeleteFilters({ ...DEFAULT_BULK_DELETE_FILTERS, dateMode: "older_30" });
+    }
+  };
+
+  const hasActiveBulkFilters =
+    bulkDeleteFilters.statuses.length > 0 ||
+    bulkDeleteFilters.types.length > 0 ||
+    bulkDeleteFilters.dateMode !== "all";
+
+  const confirmBulkDelete = async () => {
+    if (clearingLogs || bulkDeletePreview.loading || bulkDeletePreview.total === 0 || isCustomDateRangeInvalid) {
+      return;
+    }
+
+    setClearingLogs(true);
+    try {
+      const payload = buildBulkDeleteApiPayload(bulkDeleteFilters);
+      const res = await clearEmailNotificationLogs(payload);
+      const deletedCount = Number(res?.deletedCount ?? bulkDeletePreview.total);
+      setBulkDeleteOpen(false);
+      showToast(`Deleted ${deletedCount} notification log(s).`, "success");
+      if (logsPage !== 1) {
+        setLogsPage(1);
+      } else {
+        await loadLogs(1, statusFilter);
+      }
+    } catch (err) {
+      showToast(err.message || "Failed to delete notification logs", "error");
+    } finally {
+      setClearingLogs(false);
     }
   };
 
@@ -721,7 +945,11 @@ export default function EmailNotificationSettings() {
                 <span className="text-xs text-gray-500">
                   {chk.skippedReason
                     ? `Skipped: ${chk.skippedReason}`
-                    : `${chk.flagged.length} flagged out of ${chk.totalChecked} checked`}
+                    : `${chk.flagged.length} flagged out of ${chk.totalChecked} checked${
+                        chk.skippedOnLeaveCount > 0
+                          ? ` (${chk.skippedOnLeaveCount} on leave — skipped)`
+                          : ""
+                      }`}
                 </span>
               </div>
 
@@ -840,11 +1068,20 @@ export default function EmailNotificationSettings() {
             >
               <FiRefreshCw /> Refresh
             </button>
+            <button
+              type="button"
+              onClick={openBulkDeleteModal}
+              disabled={clearingLogs || logsLoading || logsTotal === 0}
+              title="Customize and delete notification delivery history"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            >
+              <FiTrash2 /> Delete History
+            </button>
           </div>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-xs border-collapse min-w-[640px]">
+          <table className="w-full text-xs border-collapse min-w-[700px]">
             <thead>
               <tr className="bg-gray-50 text-gray-600 border-b border-gray-200 uppercase">
                 <th className="py-2.5 px-2.5 text-left">Sent At</th>
@@ -854,18 +1091,19 @@ export default function EmailNotificationSettings() {
                 <th className="py-2.5 px-2.5 text-left">Recipient</th>
                 <th className="py-2.5 px-2.5 text-left">Status</th>
                 <th className="py-2.5 px-2.5 text-left">Resend ID / Note</th>
+                <th className="py-2.5 px-2.5 text-right">Action</th>
               </tr>
             </thead>
             <tbody>
               {logsLoading ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-gray-400">
+                  <td colSpan={8} className="py-8 text-center text-gray-400">
                     Loading notification logs...
                   </td>
                 </tr>
               ) : logs.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-gray-400">
+                  <td colSpan={8} className="py-8 text-center text-gray-400">
                     No notification emails sent yet.
                   </td>
                 </tr>
@@ -902,6 +1140,18 @@ export default function EmailNotificationSettings() {
                       <td className="py-2.5 px-2.5 text-gray-500 max-w-[220px] truncate" title={row.error_message || row.provider_message_id || ""}>
                         {row.error_message || row.provider_message_id || "—"}
                       </td>
+                      <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteLog(row)}
+                          disabled={deletingLogId === row.id || clearingLogs}
+                          aria-label={`Delete notification log ${row.id}`}
+                          title="Delete log entry"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-semibold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          <FiTrash2 size={12} /> {deletingLogId === row.id ? "..." : "Delete"}
+                        </button>
+                      </td>
                     </tr>
                   );
                 })
@@ -936,6 +1186,483 @@ export default function EmailNotificationSettings() {
           </div>
         )}
       </div>
+
+      {/* Modern Customizable Bulk Delete History Modal */}
+      {bulkDeleteOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-history-modal-title"
+            className="fixed inset-0 m-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-sm"
+            onClick={() => {
+              if (!clearingLogs) setBulkDeleteOpen(false);
+            }}
+          >
+            <div
+              className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden text-left animate-scaleIn"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Modal Header */}
+              <div className="flex items-start justify-between gap-3 px-6 pt-5 pb-4 border-b border-slate-200/80">
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-600 shrink-0">
+                  <FiTrash2 className="text-lg" />
+                </div>
+                <div>
+                  <h3
+                    id="delete-history-modal-title"
+                    className="text-base font-bold text-slate-900 m-0"
+                  >
+                    Delete Notification History
+                  </h3>
+                  <p className="text-xs text-slate-500 m-0 mt-0.5">
+                    Choose a preset or customize filters to remove specific delivery logs
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close delete history modal"
+                disabled={clearingLogs}
+                onClick={() => setBulkDeleteOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 bg-transparent border-none cursor-pointer transition-colors"
+              >
+                <FiX className="text-lg" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="px-6 py-5 space-y-5 max-h-[72vh] overflow-y-auto">
+              {/* Quick Presets */}
+              <div>
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                  <FiSliders size={12} /> Quick Presets
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {[
+                    {
+                      key: "all",
+                      label: "All History",
+                      active: !hasActiveBulkFilters,
+                    },
+                    {
+                      key: "skipped",
+                      label: "Skipped Only",
+                      active:
+                        bulkDeleteFilters.statuses.length === 1 &&
+                        bulkDeleteFilters.statuses[0] === "skipped" &&
+                        bulkDeleteFilters.types.length === 0 &&
+                        bulkDeleteFilters.dateMode === "all",
+                    },
+                    {
+                      key: "failed_skipped",
+                      label: "Failed & Skipped",
+                      active:
+                        bulkDeleteFilters.statuses.length === 2 &&
+                        bulkDeleteFilters.statuses.includes("failed") &&
+                        bulkDeleteFilters.statuses.includes("skipped") &&
+                        bulkDeleteFilters.types.length === 0 &&
+                        bulkDeleteFilters.dateMode === "all",
+                    },
+                    {
+                      key: "older_30",
+                      label: "Older than 30d",
+                      active:
+                        bulkDeleteFilters.statuses.length === 0 &&
+                        bulkDeleteFilters.types.length === 0 &&
+                        bulkDeleteFilters.dateMode === "older_30",
+                    },
+                  ].map((preset) => (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() => applyBulkPreset(preset.key)}
+                      className={`px-3 py-2 rounded-xl text-xs font-semibold border cursor-pointer transition-all text-center ${
+                        preset.active
+                          ? "bg-slate-900 text-white border-slate-900 shadow-sm"
+                          : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 hover:border-slate-300"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Filter by Status */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <FiFilter size={12} /> Delivery Status
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    {bulkDeleteFilters.statuses.length === 0
+                      ? "All statuses included"
+                      : `${bulkDeleteFilters.statuses.length} selected`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBulkDeleteFilters((prev) => ({ ...prev, statuses: [] }))
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition-all ${
+                      bulkDeleteFilters.statuses.length === 0
+                        ? "bg-slate-900 text-white border-slate-900"
+                        : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                    }`}
+                  >
+                    All Statuses
+                  </button>
+                  {DELETE_STATUS_OPTIONS.map((opt) => {
+                    const selected = bulkDeleteFilters.statuses.includes(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => toggleBulkStatus(opt.value)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition-all ${
+                          selected
+                            ? opt.activeCls
+                            : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                        }`}
+                      >
+                        <span className={`w-2 h-2 rounded-full ${opt.dot}`} />
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Filter by Notification Type */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Notification Type
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    {bulkDeleteFilters.types.length === 0
+                      ? "All types included"
+                      : `${bulkDeleteFilters.types.length} selected`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBulkDeleteFilters((prev) => ({ ...prev, types: [] }))
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer transition-all ${
+                      bulkDeleteFilters.types.length === 0
+                        ? "bg-slate-900 text-white border-slate-900"
+                        : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                    }`}
+                  >
+                    All Types
+                  </button>
+                  {Object.entries(TYPE_LABELS).map(([key, meta]) => {
+                    const selected = bulkDeleteFilters.types.includes(key);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => toggleBulkType(key)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer transition-all ${
+                          selected
+                            ? `${meta.cls} ring-1 ring-slate-300`
+                            : "bg-white text-slate-600 border-slate-200 hover:border-slate-300"
+                        }`}
+                      >
+                        {meta.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Time Range */}
+              <div>
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                  <FiCalendar size={12} /> Time Range
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                  {[
+                    { value: "all", label: "All Time" },
+                    { value: "older_7", label: "Older than 7d" },
+                    { value: "older_30", label: "Older than 30d" },
+                    { value: "custom", label: "Custom Dates" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() =>
+                        setBulkDeleteFilters((prev) => ({ ...prev, dateMode: opt.value }))
+                      }
+                      className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold border-none cursor-pointer transition-all ${
+                        bulkDeleteFilters.dateMode === opt.value
+                          ? "bg-white text-slate-900 shadow-sm"
+                          : "bg-transparent text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {bulkDeleteFilters.dateMode === "custom" && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Work Date From
+                      </label>
+                      <input
+                        type="date"
+                        aria-label="Delete From Date"
+                        value={bulkDeleteFilters.dateFrom}
+                        onChange={(e) =>
+                          setBulkDeleteFilters((prev) => ({
+                            ...prev,
+                            dateFrom: e.target.value,
+                          }))
+                        }
+                        className="w-full py-1.5 px-2.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Work Date To
+                      </label>
+                      <input
+                        type="date"
+                        aria-label="Delete To Date"
+                        value={bulkDeleteFilters.dateTo}
+                        onChange={(e) =>
+                          setBulkDeleteFilters((prev) => ({
+                            ...prev,
+                            dateTo: e.target.value,
+                          }))
+                        }
+                        className="w-full py-1.5 px-2.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-800"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Impact Preview Banner */}
+              <div
+                className={`p-4 rounded-xl border ${
+                  bulkDeletePreview.error
+                    ? "bg-amber-50 border-amber-200"
+                    : bulkDeletePreview.total > 0
+                    ? "bg-rose-50/80 border-rose-200"
+                    : "bg-slate-50 border-slate-200"
+                }`}
+              >
+                {bulkDeletePreview.loading ? (
+                  <div className="flex items-center gap-2 text-xs font-medium text-slate-600">
+                    <FiRefreshCw className="animate-spin" /> Calculating matching notification logs...
+                  </div>
+                ) : bulkDeletePreview.error ? (
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-800">
+                    <FiAlertTriangle className="shrink-0" /> {bulkDeletePreview.error}
+                  </div>
+                ) : bulkDeletePreview.total === 0 ? (
+                  <div className="text-xs font-medium text-slate-600">
+                    No notification logs match your selected filters.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-start gap-2.5">
+                      <FiAlertTriangle className="text-rose-600 text-base mt-0.5 shrink-0" />
+                      <div className="text-xs text-rose-900">
+                        <div className="font-bold text-sm">
+                          {bulkDeletePreview.total} notification log
+                          {bulkDeletePreview.total === 1 ? "" : "s"} will be permanently deleted
+                        </div>
+                        <div className="text-rose-700/90 mt-0.5">
+                          This action cannot be undone.
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white text-emerald-700 border border-emerald-200">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                        Sent: {bulkDeletePreview.breakdown.sent}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white text-rose-700 border border-rose-200">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                        Failed: {bulkDeletePreview.breakdown.failed}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-white text-slate-700 border border-slate-200">
+                        <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                        Skipped: {bulkDeletePreview.breakdown.skipped}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 bg-slate-50 border-t border-slate-200/80">
+              <div>
+                {hasActiveBulkFilters && (
+                  <button
+                    type="button"
+                    disabled={clearingLogs}
+                    onClick={() => setBulkDeleteFilters({ ...DEFAULT_BULK_DELETE_FILTERS })}
+                    className="text-xs font-semibold text-slate-500 hover:text-slate-800 bg-transparent border-none cursor-pointer p-0"
+                  >
+                    Reset filters
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={clearingLogs}
+                  onClick={() => setBulkDeleteOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    clearingLogs ||
+                    bulkDeletePreview.loading ||
+                    bulkDeletePreview.total === 0 ||
+                    isCustomDateRangeInvalid
+                  }
+                  onClick={confirmBulkDelete}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white border-none cursor-pointer shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <FiTrash2 size={13} />
+                  {clearingLogs
+                    ? "Deleting..."
+                    : `Delete ${bulkDeletePreview.total} Record${bulkDeletePreview.total === 1 ? "" : "s"}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>,
+          document.body
+        )}
+
+      {/* Modern Single-Row Delete Confirmation Modal */}
+      {deleteTargetRow &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-single-log-title"
+            className="fixed inset-0 m-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-sm"
+            onClick={() => {
+              if (!deletingLogId) setDeleteTargetRow(null);
+            }}
+          >
+            <div
+              className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden text-left animate-scaleIn"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 px-6 pt-5 pb-4 border-b border-slate-200/80">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-600 shrink-0">
+                    <FiTrash2 className="text-base" />
+                  </div>
+                  <div>
+                    <h3
+                      id="delete-single-log-title"
+                      className="text-base font-bold text-slate-900 m-0"
+                    >
+                      Delete Notification Log?
+                    </h3>
+                    <p className="text-xs text-slate-500 m-0 mt-0.5">
+                      This delivery record will be permanently removed
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close delete confirmation"
+                  disabled={Boolean(deletingLogId)}
+                  onClick={() => setDeleteTargetRow(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 bg-transparent border-none cursor-pointer"
+                >
+                  <FiX className="text-lg" />
+                </button>
+              </div>
+
+              <div className="px-6 py-4">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-2">
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Target</span>
+                    <span className="font-semibold text-slate-800">
+                      {deleteTargetRow.target_person_name || "—"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Recipient</span>
+                    <span className="text-slate-700 truncate max-w-[230px]">
+                      {deleteTargetRow.recipient_email || "—"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">Work Date</span>
+                    <span className="text-slate-700">
+                      {String(deleteTargetRow.work_date || "").slice(0, 10) || "—"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2 items-center">
+                    <span className="text-slate-500">Type / Status</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="font-semibold text-slate-800">
+                        {(TYPE_LABELS[deleteTargetRow.notification_type] &&
+                          TYPE_LABELS[deleteTargetRow.notification_type].label) ||
+                          deleteTargetRow.notification_type}
+                      </span>
+                      <span
+                        className={`inline-block px-1.5 py-0.5 rounded border font-semibold uppercase text-[10px] ${
+                          STATUS_BADGES[deleteTargetRow.status] ||
+                          "bg-gray-100 text-gray-700 border-gray-200"
+                        }`}
+                      >
+                        {deleteTargetRow.status}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 px-6 py-4 bg-slate-50 border-t border-slate-200/80">
+                <button
+                  type="button"
+                  disabled={Boolean(deletingLogId)}
+                  onClick={() => setDeleteTargetRow(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(deletingLogId)}
+                  onClick={confirmDeleteSingleLog}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white border-none cursor-pointer shadow-sm disabled:opacity-50"
+                >
+                  <FiTrash2 size={13} />
+                  {deletingLogId ? "Deleting..." : "Delete Log"}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

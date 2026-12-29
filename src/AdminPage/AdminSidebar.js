@@ -1,102 +1,148 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
+import {
+  fetchPendingLeaveCount,
+  LEAVE_REQUESTS_UPDATED_EVENT,
+} from "../utils/leaveApi";
 
-// ✅ Icons
+// Icons
 import {
   FiLogOut,
   FiUsers,
   FiHome,
   FiMenu,
-  FiCpu,
-  FiLock,
+  FiX,
   FiChevronDown,
-  FiChevronRight,
   FiSliders,
-  FiMapPin,
 } from "react-icons/fi";
 import {
   MdOutlineAccessTime,
-  MdSettings,
   MdPayments,
-  MdAccountBalanceWallet,
-  MdPersonAddAlt1,
-  MdBusiness,
-  MdHistory,
 } from "react-icons/md";
 
-// ✅ Main Navigation Items
-const mainNavItems = [
-  { label: "Dashboard", path: "/admin/dashboard", icon: <FiHome /> },
+const NAV_GROUPS = [
   {
-    label: "Attendance Records",
-    path: "/admin/attendance",
+    id: "attendance",
+    label: "Attendance",
     icon: <MdOutlineAccessTime />,
+    defaultOpen: true,
+    items: [
+      { label: "Attendance Records", path: "/admin/attendance" },
+      { label: "Field Site Records", path: "/admin/field-attendance" },
+      { label: "Leave Forms", path: "/admin/leave-requests" },
+      { label: "Attendance Summary", path: "/admin/attendance-summary" },
+    ],
   },
   {
-    label: "Field Site Records",
-    path: "/admin/field-attendance",
-    icon: <FiMapPin />,
-  },
-  { label: "View Payroll", path: "/admin/payroll", icon: <MdPayments /> },
-  { label: "13th Month Pay", path: "/admin/thirteenth-month", icon: <MdAccountBalanceWallet /> },
-  { label: "Persons", path: "/admin/persons", icon: <FiUsers /> },
-  {
-    label: "Department rates",
-    path: "/admin/department-rates",
-    icon: <MdBusiness />,
-  },
-  {
-    label: "Payroll Released Activity Logs",
-    path: "/admin/ReleasedPayrollLogs",
-    icon: <MdPersonAddAlt1 />,
+    id: "payroll",
+    label: "Payroll",
+    icon: <MdPayments />,
+    defaultOpen: true,
+    items: [
+      { label: "View Payroll", path: "/admin/payroll" },
+      { label: "13th Month Pay", path: "/admin/thirteenth-month" },
+      { label: "Released History Payroll", path: "/admin/released-history" },
+      { label: "Payroll Released", path: "/admin/ReleasedPayrollLogs" },
+    ],
   },
   {
-    label: "Released History Payrolls",
-    path: "/admin/released-history",
-    icon: <MdHistory />,
+    id: "organization",
+    label: "Organization",
+    icon: <FiUsers />,
+    defaultOpen: true,
+    items: [
+      { label: "Persons", path: "/admin/persons" },
+      { label: "Department Rates", path: "/admin/department-rates" },
+    ],
+  },
+  {
+    id: "settings",
+    label: "System Settings",
+    icon: <FiSliders />,
+    defaultOpen: false,
+    items: [
+      { label: "Dahua Device & Sync", path: "/admin/device-monitoring" },
+      { label: "Work Hours Settings", path: "/admin/settings" },
+      { label: "Account Settings", path: "/admin/account-settings" },
+    ],
   },
 ];
 
-// ✅ System Settings Sub-Items
-const systemSettingsItems = [
-  {
-    label: "Dahua Device & Sync",
-    path: "/admin/device-monitoring",
-    icon: <FiCpu />,
-  },
-  {
-    label: "Account Settings",
-    path: "/admin/account-settings",
-    icon: <FiLock />,
-  },
-  {
-    label: "Work Hours Settings",
-    path: "/admin/settings",
-    icon: <MdSettings />,
-  },
-];
+function isPathActive(pathname, targetPath) {
+  if (!pathname || !targetPath) return false;
+  return pathname === targetPath || pathname.startsWith(`${targetPath}/`);
+}
 
 export default function AdminSidebar({ onLogout, role }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const isSettingsActive = systemSettingsItems.some((item) =>
-    location.pathname.startsWith(item.path)
-  );
+  const activeGroupId = useMemo(() => {
+    const found = NAV_GROUPS.find((group) =>
+      group.items.some((item) => isPathActive(location.pathname, item.path))
+    );
+    return found ? found.id : null;
+  }, [location.pathname]);
 
-  const [isSystemSettingsOpen, setIsSystemSettingsOpen] = useState(true);
+  const [openGroups, setOpenGroups] = useState(() => {
+    const initial = {};
+    NAV_GROUPS.forEach((group) => {
+      const hasActive = group.items.some((item) =>
+        isPathActive(location.pathname, item.path)
+      );
+      initial[group.id] = group.defaultOpen || hasActive;
+    });
+    return initial;
+  });
 
-  // Keep settings open if currently inside one of its subpages
+  // Always expand the group containing the currently active route
   useEffect(() => {
-    if (isSettingsActive) {
-      setIsSystemSettingsOpen(true);
+    if (activeGroupId) {
+      setOpenGroups((prev) =>
+        prev[activeGroupId] ? prev : { ...prev, [activeGroupId]: true }
+      );
     }
-  }, [isSettingsActive]);
+  }, [activeGroupId]);
+
+  const toggleGroup = (groupId) => {
+    setOpenGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+  };
 
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const [pendingLeaveCount, setPendingLeaveCount] = useState(0);
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth <= 760 : false
   );
+
+  const loadPendingLeaveCount = useCallback(async () => {
+    try {
+      const res = await fetchPendingLeaveCount();
+      if (res && typeof res.pending === "number") {
+        setPendingLeaveCount(res.pending);
+      }
+    } catch (_) {
+      // Non-critical badge refresh
+    }
+  }, []);
+
+  useEffect(() => {
+    loadPendingLeaveCount();
+  }, [location.pathname, loadPendingLeaveCount]);
+
+  useEffect(() => {
+    const onRefresh = () => loadPendingLeaveCount();
+    window.addEventListener(LEAVE_REQUESTS_UPDATED_EVENT, onRefresh);
+    window.addEventListener("focus", onRefresh);
+    const interval = setInterval(loadPendingLeaveCount, 60000);
+    return () => {
+      window.removeEventListener(LEAVE_REQUESTS_UPDATED_EVENT, onRefresh);
+      window.removeEventListener("focus", onRefresh);
+      clearInterval(interval);
+    };
+  }, [loadPendingLeaveCount]);
 
   useEffect(() => {
     function handleResize() {
@@ -107,8 +153,10 @@ export default function AdminSidebar({ onLogout, role }) {
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
-  // close drawer on navigation
+  // Close mobile drawer on navigation
   useEffect(() => setIsMobileOpen(false), [location.pathname]);
+
+  const isDashboardActive = isPathActive(location.pathname, "/admin/dashboard");
 
   return (
     <>
@@ -116,25 +164,28 @@ export default function AdminSidebar({ onLogout, role }) {
       {isMobile && (
         <div className="fixed top-3 left-3 right-3 h-14 flex items-center gap-3 z-[120]">
           <button
+            type="button"
             aria-label="Open menu"
             onClick={() => setIsMobileOpen(true)}
             className="w-11 h-11 rounded-[10px] bg-[#237227] text-white flex items-center justify-center cursor-pointer text-xl border-none"
           >
             <FiMenu />
           </button>
-          <div className="text-base font-bold text-gray-800">Multifactors Sales Attendance</div>
+          <div className="text-base font-bold text-gray-800">
+            Multifactors Sales Attendance
+          </div>
         </div>
       )}
 
       {/* Sidebar */}
-      <div
+      <aside
         className={[
           "admin-sidebar flex flex-col fixed left-0 top-0 h-screen max-h-screen bg-white border-r border-gray-200 pt-5 font-sans overflow-hidden",
           isMobile
             ? isMobileOpen
-              ? "w-[260px] z-[120] shadow-md"
+              ? "w-[270px] z-[120] shadow-xl"
               : "hidden"
-            : "w-[295px] z-[100] shadow-md",
+            : "w-[295px] z-[100] shadow-sm",
         ].join(" ")}
       >
         <style>{`
@@ -157,95 +208,142 @@ export default function AdminSidebar({ onLogout, role }) {
           }
         `}</style>
 
-        {/* Logo */}
-        <div className="flex items-center gap-3 px-6 pb-4 mb-3 border-b border-[#9E9E9E] flex-shrink-0">
+        {/* Logo Header */}
+        <div className="flex items-center justify-between gap-2 px-6 pb-4 mb-3 border-b border-gray-200 flex-shrink-0">
           <img
             src={process.env.PUBLIC_URL + "/image/logosidebar.jpg"}
             alt="Multifactors Sales Attendance Logo"
             className="w-42 h-auto"
           />
+          {isMobile && (
+            <button
+              type="button"
+              aria-label="Close menu"
+              onClick={() => setIsMobileOpen(false)}
+              className="p-1.5 rounded-lg text-gray-500 hover:text-gray-800 hover:bg-gray-100 bg-transparent border-none cursor-pointer flex items-center justify-center"
+            >
+              <FiX className="text-lg" />
+            </button>
+          )}
         </div>
 
         {/* Scrollable Navigation */}
-        <div className="flex-1 overflow-y-auto px-4 custom-sidebar-scroll pb-4 space-y-1">
-          {/* Main Nav Items */}
-          <nav className="flex flex-col gap-1.5">
-            {mainNavItems.map((item) => {
-              const isActive = location.pathname.startsWith(item.path);
+        <nav
+          aria-label="Admin Navigation"
+          className="flex-1 overflow-y-auto px-3.5 custom-sidebar-scroll pb-4 space-y-1.5 text-sm leading-5"
+        >
+          {/* Standalone Dashboard Item */}
+          <button
+            type="button"
+            onClick={() => navigate("/admin/dashboard")}
+            className={[
+              "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm leading-5 cursor-pointer transition-colors text-left w-full border-none",
+              isDashboardActive
+                ? "bg-[#237227] text-white font-semibold"
+                : "bg-transparent hover:bg-gray-100 text-gray-800 font-semibold",
+            ].join(" ")}
+          >
+            <span
+              className={[
+                "text-[1.15rem] w-5 flex items-center justify-center flex-shrink-0",
+                isDashboardActive ? "text-white" : "text-[#237227]",
+              ].join(" ")}
+            >
+              <FiHome />
+            </span>
+            <span className="truncate">Dashboard</span>
+          </button>
+
+          {/* Collapsible Category Groups */}
+          <div className="space-y-1 pt-1">
+            {NAV_GROUPS.map((group) => {
+              const isOpen = Boolean(openGroups[group.id]);
+              const hasActiveChild = activeGroupId === group.id;
 
               return (
-                <button
-                  key={item.path}
-                  onClick={() => navigate(item.path)}
-                  className={[
-                    "flex items-center gap-3.5 rounded-lg px-4 py-3 text-[15px] font-medium cursor-pointer transition-colors text-left w-full border-none outline-none focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 shadow-none",
-                    isActive
-                      ? "bg-[#237227] text-white shadow-none"
-                      : "bg-transparent hover:!bg-gray-50 text-gray-700 hover:text-gray-900",
-                  ].join(" ")}
-                >
-                  <span className="text-[1.3rem] min-w-5 flex items-center">
-                    {item.icon}
-                  </span>
-                  <span className="truncate">{item.label}</span>
-                </button>
+                <div key={group.id} className="pt-1">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleGroup(group.id)}
+                    className={[
+                      "flex items-center justify-between w-full rounded-lg px-3 py-2 text-sm leading-5 font-semibold cursor-pointer transition-colors bg-transparent hover:bg-gray-50 border-none text-left",
+                      hasActiveChild ? "text-[#1a5a1d]" : "text-gray-800",
+                    ].join(" ")}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className={[
+                          "text-[1.15rem] w-5 flex items-center justify-center flex-shrink-0",
+                          hasActiveChild ? "text-[#237227]" : "text-gray-500",
+                        ].join(" ")}
+                      >
+                        {group.icon}
+                      </span>
+                      <span className="truncate">{group.label}</span>
+                    </span>
+                    <FiChevronDown
+                      className={[
+                        "text-base text-gray-400 flex-shrink-0 transition-transform duration-200",
+                        isOpen ? "rotate-0" : "-rotate-90",
+                      ].join(" ")}
+                    />
+                  </button>
+
+                  {isOpen && (
+                    <div className="flex flex-col gap-0.5 mt-1 ml-[22px] pl-3 border-l border-gray-200">
+                      {group.items.map((item) => {
+                        const isActive = isPathActive(
+                          location.pathname,
+                          item.path
+                        );
+
+                        const isLeaveFormsItem = item.path === "/admin/leave-requests";
+                        return (
+                          <button
+                            key={item.path}
+                            type="button"
+                            onClick={() => navigate(item.path)}
+                            className={[
+                              "flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm leading-5 cursor-pointer transition-colors text-left w-full border-none",
+                              isActive
+                                ? "bg-[#237227] text-white font-semibold"
+                                : "bg-transparent hover:bg-gray-100 text-gray-600 hover:text-gray-900 font-medium",
+                            ].join(" ")}
+                          >
+                            <span className="truncate">{item.label}</span>
+                            {isLeaveFormsItem && pendingLeaveCount > 0 && (
+                              <span
+                                aria-label={`${pendingLeaveCount} pending leave request${pendingLeaveCount === 1 ? "" : "s"}`}
+                                className={[
+                                  "inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold shrink-0",
+                                  isActive
+                                    ? "bg-white text-[#237227]"
+                                    : "bg-indigo-600 text-white",
+                                ].join(" ")}
+                              >
+                                {pendingLeaveCount > 99 ? "99+" : pendingLeaveCount}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               );
             })}
-          </nav>
-
-          {/* System Settings Section */}
-          <div className="pt-3 mt-3 border-t border-gray-100">
-            <button
-              type="button"
-              onClick={() => setIsSystemSettingsOpen(!isSystemSettingsOpen)}
-              className="flex items-center justify-between w-full px-3 py-2 text-xs font-bold uppercase tracking-wider text-gray-600 hover:text-gray-900 bg-transparent border-none cursor-pointer"
-            >
-              <span className="flex items-center gap-2">
-                <FiSliders className="text-sm text-[#237227]" />
-                System Settings
-              </span>
-              {isSystemSettingsOpen ? (
-                <FiChevronDown className="text-sm" />
-              ) : (
-                <FiChevronRight className="text-sm" />
-              )}
-            </button>
-
-            {isSystemSettingsOpen && (
-              <div className="flex flex-col gap-1 mt-1 pl-2">
-                {systemSettingsItems.map((item) => {
-                  const isActive = location.pathname.startsWith(item.path);
-
-                  return (
-                    <button
-                      key={item.path}
-                      onClick={() => navigate(item.path)}
-                      className={[
-                        "flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium cursor-pointer transition-colors text-left w-full border-none outline-none focus:outline-none focus:ring-0 shadow-none",
-                        isActive
-                          ? "bg-[#237227] text-white shadow-none font-semibold"
-                          : "bg-transparent hover:!bg-gray-50 text-gray-600 hover:text-gray-900",
-                      ].join(" ")}
-                    >
-                      <span className="text-[1.15rem] min-w-5 flex items-center">
-                        {item.icon}
-                      </span>
-                      <span className="truncate">{item.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
           </div>
-        </div>
+        </nav>
 
-        {/* Logout */}
-        <div className="p-4 border-t border-gray-100 flex-shrink-0 bg-white">
+        {/* Logout Footer */}
+        <div className="p-3.5 border-t border-gray-100 flex-shrink-0 bg-white">
           <button
+            type="button"
             onClick={onLogout}
-            className="flex items-center justify-center gap-3 bg-[#666666] hover:bg-red-600 text-white border-none rounded-xl w-full py-3 text-base font-semibold cursor-pointer transition-all duration-200 outline-none focus:outline-none shadow-none hover:shadow-none"
+            className="flex items-center justify-center gap-2 bg-gray-100 hover:bg-red-600 text-gray-700 hover:text-white border border-gray-200 hover:border-red-600 rounded-lg w-full py-2.5 text-sm leading-5 font-semibold cursor-pointer transition-colors duration-150"
           >
-            <FiLogOut className="text-[1.2rem]" />
+            <FiLogOut className="text-base" />
             <span>Logout</span>
           </button>
         </div>
@@ -259,7 +357,7 @@ export default function AdminSidebar({ onLogout, role }) {
             className="fixed inset-0 bg-black/[0.36] z-[119]"
           />
         )}
-      </div>
+      </aside>
     </>
   );
 }

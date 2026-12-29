@@ -16,6 +16,10 @@ import { generatePayslipPdf, isChunkLoadError } from "./generatePayslipPdf";
 import { clearAppCachesAndReload } from "../../registerServiceWorker";
 import { hasHolidayPayEligibility } from "../../utils/holidayPayEligibility";
 import { parseCutoffPeriod, filterAttendanceToPeriod } from "../../utils/cutoffPeriod";
+import {
+  summarizeApprovedLeavesForPeriod,
+  formatLeaveDaysShort,
+} from "../../utils/leaveApi";
 import { calculateTieredLateDeduction } from "../Payroll";
 
 // detailedAttendance: [{ date, morningIn, morningOut, afternoonIn, afternoonOut, lateCount, lateDetails: [{session, time, status}]}]
@@ -24,6 +28,8 @@ export default function PayslipModal({
   person,
   detailedAttendance = [],
   allAttendance = [],
+  approvedLeaves = [],
+  leaveSummary = null,
   onClose,
   showPrintButton,
   period,
@@ -358,6 +364,8 @@ export default function PayslipModal({
         cashAdvanceTotalInPeriod,
         expensesEntries,
         expensesTotalInPeriod,
+        approvedLeaveDays: effectiveLeaveSummary.paidLeaveDays || 0,
+        unpaidLeaveDays: effectiveLeaveSummary.unpaidLeaveDays || 0,
       });
     } catch (err) {
       console.error("Failed to download payslip PDF:", err);
@@ -662,6 +670,16 @@ export default function PayslipModal({
     return now < target;
   }
 
+  const effectiveLeaveSummary =
+    leaveSummary ||
+    summarizeApprovedLeavesForPeriod(
+      approvedLeaves,
+      person?.id,
+      periodBounds?.startStr || "",
+      periodBounds?.endStr || "",
+    );
+  const leaveByDate = effectiveLeaveSummary?.leaveByDate || {};
+
   // Calculate absent days strictly within the selected payroll cutoff period
   let absentDates = [];
   if (periodBounds) {
@@ -680,7 +698,7 @@ export default function PayslipModal({
           .filter(Boolean),
       );
 
-      // Build all non-weekend, non-holiday dates in the period
+      // Build all non-weekend, non-holiday, non-approved-full-day-leave dates in the period
       let allDates = [];
       for (
         let d = new Date(startDate);
@@ -693,6 +711,8 @@ export default function PayslipModal({
         if (!dateStr) continue;
         // Skip if this date is a holiday in the fetched holidayDetails
         if (holidaySet.has(dateStr)) continue;
+        // Skip if covered by an approved full-day leave
+        if (leaveByDate[dateStr]?.dayFraction >= 1) continue;
         allDates.push(dateStr);
       }
 
@@ -1109,6 +1129,54 @@ export default function PayslipModal({
             </>
           )}
 
+          {/* Approved Leaves Summary (Visibility Only) */}
+          {effectiveLeaveSummary && effectiveLeaveSummary.totalLeaveDays > 0 && (
+            <div className="mb-6 p-4 rounded-xl bg-indigo-50/60 border border-indigo-200/80">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                <h3 className="text-[1.05rem] font-bold text-indigo-950 m-0 flex items-center gap-2">
+                  <Icon
+                    as={FiCalendar}
+                    size={16}
+                    color="#4338ca"
+                    ariaLabel="Approved Leaves"
+                  />
+                  Approved Leaves This Period ({formatLeaveDaysShort(effectiveLeaveSummary.totalLeaveDays)}{" "}
+                  {effectiveLeaveSummary.totalLeaveDays === 1 ? "day" : "days"})
+                </h3>
+                <span className="text-[11px] font-semibold text-indigo-700 bg-white border border-indigo-200 px-2.5 py-0.5 rounded-full">
+                  Visibility only — does not alter pay calculation
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {(effectiveLeaveSummary.leaves || []).map((lr) => (
+                  <div
+                    key={lr.id || `${lr.start_date}-${lr.leave_type}`}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs border bg-white ${
+                      lr.isUnpaid ? "border-amber-200 text-amber-900" : "border-indigo-200 text-indigo-950"
+                    }`}
+                  >
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        lr.isUnpaid
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-indigo-100 text-indigo-800"
+                      }`}
+                    >
+                      {lr.isUnpaid ? "Unpaid Leave" : lr.displayType}
+                    </span>
+                    <span className="font-mono text-[11px] text-gray-700">
+                      {lr.start_date}
+                      {lr.end_date && lr.end_date !== lr.start_date ? ` – ${lr.end_date}` : ""}
+                    </span>
+                    <span className="font-semibold text-gray-600">
+                      ({formatLeaveDaysShort(lr.daysInPeriod)}d)
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Attendance Table */}
           <h3 className="text-[1.4rem] font-semibold text-gray-800 mt-8 mb-4 border-b-2 border-[#237227] pb-2">
             <Icon
@@ -1144,12 +1212,15 @@ export default function PayslipModal({
                     const isHolidayDate = holidayDetails.some(
                       (h) => safeFormatYMD(h.date || h.holiday_date) === rec.date,
                     );
+                    const matchedLeave = leaveByDate[rec.date] || null;
 
                     // Attendance In (1st attempt of attendance)
                     let attendanceInDisplay = "N/A";
                     const inTime = rec.attendanceIn || rec.morningIn;
                     if (inTime) {
                       attendanceInDisplay = inTime;
+                    } else if (matchedLeave) {
+                      attendanceInDisplay = matchedLeave.label;
                     } else if (isWeekend) {
                       attendanceInDisplay = "- (Rest Day)";
                     } else if (isHolidayDate) {
@@ -1163,6 +1234,8 @@ export default function PayslipModal({
                     const outTime = rec.attendanceOut || rec.afternoonOut || rec.morningOut;
                     if (outTime) {
                       attendanceOutDisplay = outTime;
+                    } else if (matchedLeave) {
+                      attendanceOutDisplay = "-";
                     } else if (isWeekend || isHolidayDate) {
                       attendanceOutDisplay = "-";
                     } else if (!isNotYetTime("afternoon", rec.date, "out")) {
@@ -1232,8 +1305,17 @@ export default function PayslipModal({
                               {(holidayDetails.find((h) => safeFormatYMD(h.date || h.holiday_date) === rec.date)?.description || "Holiday")} (No Holiday Pay)
                             </span>
                           ) : null}
+                          {matchedLeave && (
+                            <span
+                              className={`block text-[10px] font-sans font-semibold mt-0.5 ${
+                                matchedLeave.isUnpaid ? "text-amber-700" : "text-indigo-700"
+                              }`}
+                            >
+                              {matchedLeave.label}
+                            </span>
+                          )}
                         </td>
-                        <td className={`py-2.5 px-2 border-b border-gray-200 ${rec.morningInStatus === 'late' ? 'text-red-500' : earlyInHoursForRow > 0 || rec.morningInStatus === 'early-in' ? 'text-[#237227] font-semibold' : 'text-gray-800'}`}>
+                        <td className={`py-2.5 px-2 border-b border-gray-200 ${!inTime && matchedLeave ? (matchedLeave.isUnpaid ? 'text-amber-700 font-semibold' : 'text-indigo-700 font-semibold') : rec.morningInStatus === 'late' ? 'text-red-500' : earlyInHoursForRow > 0 || rec.morningInStatus === 'early-in' ? 'text-[#237227] font-semibold' : 'text-gray-800'}`}>
                           {attendanceInDisplay}
                         </td>
                         <td className={`py-2.5 px-2 border-b border-gray-200 ${isEarlyOutForRow ? 'text-orange-600 font-semibold' : 'text-gray-800'}`}>
@@ -1267,7 +1349,16 @@ export default function PayslipModal({
                           {dayFraction === 0 && !isWeekend && matchedHolidayPay && (
                             <span className="text-xs text-emerald-600 font-semibold block">(Holiday)</span>
                           )}
-                          {dayFraction === 0 && !isWeekend && !matchedHolidayPay && (
+                          {dayFraction === 0 && !isWeekend && !matchedHolidayPay && matchedLeave && (
+                            <span
+                              className={`text-xs font-semibold block ${
+                                matchedLeave.isUnpaid ? "text-amber-700" : "text-indigo-700"
+                              }`}
+                            >
+                              ({matchedLeave.isUnpaid ? "Unpaid Leave" : "On Leave"})
+                            </span>
+                          )}
+                          {dayFraction === 0 && !isWeekend && !matchedHolidayPay && !matchedLeave && (
                             <span className="text-xs text-red-500 block">(0 day)</span>
                           )}
                         </td>

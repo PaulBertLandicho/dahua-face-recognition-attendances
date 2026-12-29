@@ -254,4 +254,63 @@ describe("AttendanceTable server-side lazy pagination", () => {
       );
     });
   });
+
+  test("Edit Time sets manually_edited = 1 without changing attendance method (e.g. face remains face)", async () => {
+    const Swal = require("sweetalert2");
+    Swal.fire.mockResolvedValueOnce({
+      value: { date: "2026-12-29", time: "08:00:00", event: "time-in" },
+    });
+
+    const updateEqMock = jest.fn().mockResolvedValue({ error: null });
+    const updateMock = jest.fn(() => ({ eq: updateEqMock }));
+
+    const baseImpl = supabase.from.getMockImplementation();
+    supabase.from.mockImplementation((table) => {
+      if (table === "attendance") {
+        return { update: updateMock };
+      }
+      return baseImpl(table);
+    });
+
+    fetchAttendanceRecordsPage.mockResolvedValue({
+      data: [
+        {
+          id: 42,
+          person_id: "1",
+          name: "Alice Reyes",
+          department: "IT-STAFF",
+          event: "time-in",
+          method: "face",
+          device_time: "2026-12-29 08:15:00",
+          status: "late",
+          archived: 0,
+          photo: null,
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 10,
+      totalPages: 1,
+    });
+
+    render(<AttendanceTable />);
+    await screen.findByText("Alice Reyes");
+
+    fireEvent.click(screen.getByRole("button", { name: /Edit Time/i }));
+
+    await waitFor(() => {
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          device_time: "2026-12-29 08:00:00",
+          event: "time-in",
+          manually_edited: 1,
+        })
+      );
+    });
+
+    // Confirm method is NOT overwritten (stays "face")
+    const updatePayload = updateMock.mock.calls[0][0];
+    expect(updatePayload).not.toHaveProperty("method");
+    expect(updateEqMock).toHaveBeenCalledWith("id", 42);
+  });
 });

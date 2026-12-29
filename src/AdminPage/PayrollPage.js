@@ -42,6 +42,10 @@ import {
   fetchPayrollPeriodData,
   syncPayrollPeriodRows,
 } from "../utils/payrollApi";
+import {
+  summarizeApprovedLeavesForPeriod,
+  formatLeaveDaysShort,
+} from "../utils/leaveApi";
 
 function hasPayrollRowChanged(dbRow, payload) {
   if (!dbRow || !dbRow.id) return true;
@@ -231,6 +235,7 @@ export default function PayrollPage() {
   const [rawHolidays, setRawHolidays] = useState([]);
   const [rawExpenses, setRawExpenses] = useState([]);
   const [rawPayrollDb, setRawPayrollDb] = useState([]);
+  const [rawApprovedLeaves, setRawApprovedLeaves] = useState([]);
 
   // Period state
   const [startDate, setStartDate] = useState("");
@@ -329,6 +334,7 @@ export default function PayrollPage() {
       holidaysData,
       expensesData,
       showAll = false,
+      approvedLeavesData = [],
     ) => {
       if (!sDate || !eDate || !personsData || !personsData.length) {
         return [];
@@ -391,9 +397,12 @@ export default function PayrollPage() {
 
       const results = await Promise.all(
         personsData.map(async (person) => {
-          // Attendance for this person inside the selected period
+          // Attendance for this person inside the selected period (excluding leave-form log entries)
           const personAttendance = (attData || []).filter((a) => {
             if (String(a.person_id) !== String(person.id)) return false;
+            const ev = String(a.event || "").trim().toLowerCase();
+            const method = String(a.method || "").trim().toLowerCase();
+            if (ev === "leave" || method === "leave-form") return false;
             const workDate = formatYMD(a.attendance_work_date);
             if (workDate) {
               return workDate >= sDate && workDate <= eDate;
@@ -420,9 +429,18 @@ export default function PayrollPage() {
               ) * 100,
             ) / 100;
 
-          // If no attendance and no expenses, skip unless showAll is toggled
+          const leaveSummary = summarizeApprovedLeavesForPeriod(
+            approvedLeavesData,
+            person.id,
+            sDate,
+            eDate,
+          );
+
+          // If no attendance, no expenses, and no approved leave, skip unless showAll is toggled
           const hasActivity =
-            personAttendance.length > 0 || periodExpenses.length > 0;
+            personAttendance.length > 0 ||
+            periodExpenses.length > 0 ||
+            leaveSummary.totalLeaveDays > 0;
           if (!showAll && !hasActivity) {
             return null;
           }
@@ -581,9 +599,12 @@ export default function PayrollPage() {
             const hd = formatYMD(h.date || h.holiday_date);
             return hd && hd >= sDate && hd <= eDate;
           });
-          const personAllAttendance = (attData || []).filter(
-            (a) => String(a.person_id) === String(person.id),
-          );
+          const personAllAttendance = (attData || []).filter((a) => {
+            if (String(a.person_id) !== String(person.id)) return false;
+            const ev = String(a.event || "").trim().toLowerCase();
+            const method = String(a.method || "").trim().toLowerCase();
+            return ev !== "leave" && method !== "leave-form";
+          });
           let totalHolidayPay = 0;
           const holidayPayDetails = holidaysInPeriod
             .map((h) => {
@@ -691,7 +712,8 @@ export default function PayrollPage() {
               (dateStr) =>
                 dateStr < todayStr &&
                 !attendedDatesSet.has(dateStr) &&
-                !holidaySet.has(dateStr),
+                !holidaySet.has(dateStr) &&
+                !(leaveSummary.leaveByDate[dateStr]?.dayFraction >= 1),
             );
             absentCount = absentDates.length;
           } catch (e) {
@@ -736,6 +758,8 @@ export default function PayrollPage() {
             released: !!dbRow?.released,
             dbId: dbRow?.id || null,
             absentCount,
+            approvedLeaves: leaveSummary.leaves,
+            leaveSummary,
             _syncRow: needsDbSync
               ? { ...(dbRow?.id ? { id: dbRow.id } : {}), ...syncPayload }
               : null,
@@ -816,6 +840,7 @@ export default function PayrollPage() {
               ? res.payrollPeriods.filter(Boolean)
               : [],
             expenses: Array.isArray(res.expenses) ? res.expenses : [],
+            approvedLeaves: Array.isArray(res.approvedLeaves) ? res.approvedLeaves : [],
           };
           periodCacheRef.current.set(periodKey, bundle);
         }
@@ -826,6 +851,7 @@ export default function PayrollPage() {
         setRawAttendance(bundle.attendance);
         setRawPayrollDb(bundle.payrollPeriodsDb);
         setRawExpenses(bundle.expenses);
+        setRawApprovedLeaves(bundle.approvedLeaves || []);
 
         const {
           persons: personsData,
@@ -845,6 +871,7 @@ export default function PayrollPage() {
           holidaysData,
           bundle.expenses,
           false,
+          bundle.approvedLeaves || [],
         );
         if (seq !== periodLoadSeqRef.current) return;
         setPayrollPeriods(computed);
@@ -894,6 +921,7 @@ export default function PayrollPage() {
           ? res.payrollPeriods.filter(Boolean)
           : [];
         const expensesData = Array.isArray(res.expenses) ? res.expenses : [];
+        const approvedLeavesData = Array.isArray(res.approvedLeaves) ? res.approvedLeaves : [];
 
         const resolvedStart = res.period?.startDate || "";
         const resolvedEnd = res.period?.endDate || "";
@@ -911,6 +939,7 @@ export default function PayrollPage() {
             attendance: attData,
             payrollPeriodsDb: payrollDb,
             expenses: expensesData,
+            approvedLeaves: approvedLeavesData,
           });
         }
 
@@ -922,6 +951,7 @@ export default function PayrollPage() {
         setRawHolidays(holidaysData);
         setRawExpenses(expensesData);
         setRawPayrollDb(payrollDb);
+        setRawApprovedLeaves(approvedLeavesData);
 
         setPersons(personsData);
         setDeptRates(deptData);
@@ -942,6 +972,7 @@ export default function PayrollPage() {
           holidaysData,
           expensesData,
           false,
+          approvedLeavesData,
         );
         if (seq !== periodLoadSeqRef.current) return;
         setPayrollPeriods(computed);
@@ -1767,6 +1798,8 @@ export default function PayrollPage() {
       detailedAttendance,
       period,
       allAttendance: personAllAttendance,
+      approvedLeaves: payrollPeriod.approvedLeaves || [],
+      leaveSummary: payrollPeriod.leaveSummary || null,
     });
     setShowPayslip(true);
   };
@@ -1842,6 +1875,7 @@ export default function PayrollPage() {
           rawHolidays,
           rawExpenses,
           false,
+          rawApprovedLeaves,
         );
         if (seq !== otCalcSeqRef.current) return;
         setPayrollPeriods(computed);
@@ -2179,10 +2213,13 @@ export default function PayrollPage() {
             }
 
             const attendedDates = detailedAttendance.map((a) => formatYMD(a.date || a.device_time)).filter(Boolean);
+            const leaveByDateForPdf = periodEntry.leaveSummary?.leaveByDate || {};
 
             absentDates = allDates.filter(
               (dateStr) =>
-                dateStr < todayStr && !attendedDates.includes(dateStr),
+                dateStr < todayStr &&
+                !attendedDates.includes(dateStr) &&
+                !(leaveByDateForPdf[dateStr]?.dayFraction >= 1),
             );
           }
         }
@@ -2383,6 +2420,8 @@ export default function PayrollPage() {
           expensesEntries: periodEntry.expensesEntries || [],
           expensesTotalInPeriod: periodEntry.expenses || payroll.expenses || 0,
           otHours: totalOtHours,
+          approvedLeaveDays: periodEntry.leaveSummary?.paidLeaveDays || 0,
+          unpaidLeaveDays: periodEntry.leaveSummary?.unpaidLeaveDays || 0,
         });
       } catch (err) {
         console.error(
@@ -2458,6 +2497,7 @@ export default function PayrollPage() {
         "Daily Rate (₱)": person.daily_rate ?? 0,
         "Late Penalty (₱)": person.late_penalty ?? 0,
         "Days Present": payroll.daysPresent ?? 0,
+        "Approved Leave (Days)": p.leaveSummary?.totalLeaveDays ?? 0,
         "Absent Count": p.absentCount ?? 0,
         "Late Count": payroll.lateCount ?? 0,
         "Gross Pay (₱)": payroll.gross ?? 0,
@@ -2933,6 +2973,7 @@ export default function PayrollPage() {
                 <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Daily Rate (₱)</th>
                 <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Late Penalty (₱)</th>
                 <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Days Present</th>
+                <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Approved Leave</th>
                 <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Late Count</th>
                 <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Absent</th>
                 <th className="sticky top-0 z-10 bg-white text-black font-bold p-3.5 text-left border-b-2 border-gray-200 tracking-wide uppercase text-xs whitespace-nowrap">Expenses (₱)</th>
@@ -2943,19 +2984,25 @@ export default function PayrollPage() {
             <tbody>
               {isInitialLoading || isRecalculating ? (
                 <tr>
-                  <td colSpan={12} className="text-center py-16 px-5 text-gray-500 text-base">
+                  <td colSpan={13} className="text-center py-16 px-5 text-gray-500 text-base">
                     Loading payroll records...
                   </td>
                 </tr>
               ) : currentRecords.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="text-center py-16 px-5 text-gray-500 text-base">
+                  <td colSpan={13} className="text-center py-16 px-5 text-gray-500 text-base">
                     No payroll records found for this period.
                   </td>
                 </tr>
               ) : (
                 currentRecords.map((p, idx) => {
                   const { person, period, payroll } = p;
+                  const leaveSummary = p.leaveSummary || { totalLeaveDays: 0, summaryBadges: [], leaves: [] };
+                  const leaveTooltip = (leaveSummary.leaves || [])
+                    .map((lr) =>
+                      `${lr.displayType}: ${lr.start_date}${lr.end_date !== lr.start_date ? ` to ${lr.end_date}` : ""} (${formatLeaveDaysShort(lr.daysInPeriod)}d)`
+                    )
+                    .join("\n");
                   return (
                     <tr key={person.id + period} className="even:bg-[#f9fafb] odd:bg-white">
                       <td className="py-3.5 px-3 border-b border-gray-200 text-gray-800 font-mono">
@@ -2975,6 +3022,26 @@ export default function PayrollPage() {
                           : "N/A"}
                       </td>
                       <td className="py-3.5 px-3 border-b border-gray-200 text-gray-800">{payroll.daysPresent}</td>
+                      <td className="py-3.5 px-3 border-b border-gray-200 text-gray-800" title={leaveTooltip || undefined}>
+                        {leaveSummary.totalLeaveDays > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {leaveSummary.summaryBadges.map((b, bIdx) => (
+                              <span
+                                key={`${b.label}-${bIdx}`}
+                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${
+                                  b.isUnpaid
+                                    ? "bg-amber-50 text-amber-800 border-amber-200"
+                                    : "bg-indigo-50 text-indigo-700 border-indigo-200"
+                                }`}
+                              >
+                                {formatLeaveDaysShort(b.days)}d {b.label}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400">—</span>
+                        )}
+                      </td>
                       <td className="py-3.5 px-3 border-b border-gray-200 text-gray-800">{payroll.lateCount}</td>
                       <td className="py-3.5 px-3 border-b border-gray-200 text-gray-800">{p.absentCount ?? 0}</td>
                       <td className="py-3.5 px-3 border-b border-gray-200 text-gray-800 whitespace-nowrap">
@@ -3269,6 +3336,8 @@ export default function PayrollPage() {
           daysWorked={selected.daysWorked}
           detailedAttendance={selected.detailedAttendance}
           allAttendance={selected.allAttendance || []}
+          approvedLeaves={selected.approvedLeaves || []}
+          leaveSummary={selected.leaveSummary || null}
           onClose={handleClosePayslip}
           onPrint={handlePrintPayslip}
           showPrintButton={true}

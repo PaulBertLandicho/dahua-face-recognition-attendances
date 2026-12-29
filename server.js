@@ -342,6 +342,16 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
     if (!colNames.includes("notes")) {
       await pool.query("ALTER TABLE attendance ADD COLUMN notes TEXT NULL AFTER photo");
     }
+    if (!colNames.includes("leave_request_id")) {
+      await pool.query("ALTER TABLE attendance ADD COLUMN leave_request_id BIGINT NULL AFTER notes");
+    }
+    if (!colNames.includes("manually_edited")) {
+      await pool.query("ALTER TABLE attendance ADD COLUMN manually_edited TINYINT(1) NOT NULL DEFAULT 0 AFTER archived");
+    }
+    const [leaveIdxRows] = await pool.query("SHOW INDEX FROM attendance WHERE Key_name = 'idx_attendance_leave_request'");
+    if (!leaveIdxRows || leaveIdxRows.length === 0) {
+      await pool.query("CREATE INDEX idx_attendance_leave_request ON attendance (leave_request_id)");
+    }
     const [idxRows] = await pool.query("SHOW INDEX FROM attendance WHERE Key_name = 'idx_attendance_photo_prefix'");
     if (!idxRows || idxRows.length === 0) {
       await pool.query("CREATE INDEX idx_attendance_photo_prefix ON attendance (photo(1), archived, device_time)");
@@ -405,6 +415,59 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
     `);
   } catch (e) {
     console.warn("face_token_uses table init warning:", e.message);
+  }
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS leave_requests (
+        id BIGINT NOT NULL AUTO_INCREMENT,
+        person_id VARCHAR(191) NOT NULL,
+        employee_name VARCHAR(255) NOT NULL,
+        department VARCHAR(255) NULL,
+        manager_name VARCHAR(255) NULL,
+        leave_type VARCHAR(64) NOT NULL,
+        other_leave_type VARCHAR(120) NULL,
+        start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        duration_type VARCHAR(32) NOT NULL DEFAULT 'full_day',
+        total_days DECIMAL(5,2) NOT NULL DEFAULT 1.00,
+        reason TEXT NOT NULL,
+        contact_number VARCHAR(64) NULL,
+        employee_signature LONGTEXT NULL,
+        attachment_data LONGTEXT NULL,
+        attachment_name VARCHAR(255) NULL,
+        attachment_mime VARCHAR(64) NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'submitted',
+        admin_remarks TEXT NULL,
+        manager_signature LONGTEXT NULL,
+        reviewed_by VARCHAR(255) NULL,
+        reviewed_at DATETIME NULL,
+        submitted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        archived TINYINT(1) NOT NULL DEFAULT 0,
+        PRIMARY KEY (id),
+        KEY idx_leave_person_dates (person_id, start_date, end_date),
+        KEY idx_leave_status_submitted (status, submitted_at),
+        KEY idx_leave_dates (start_date, end_date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    const [leaveCols] = await pool.query("SHOW COLUMNS FROM leave_requests");
+    const leaveColNames = (leaveCols || []).map((c) => c.Field);
+    if (!leaveColNames.includes("employee_signature")) {
+      await pool.query("ALTER TABLE leave_requests ADD COLUMN employee_signature LONGTEXT NULL AFTER contact_number");
+    }
+    if (!leaveColNames.includes("attachment_data")) {
+      await pool.query("ALTER TABLE leave_requests ADD COLUMN attachment_data LONGTEXT NULL AFTER employee_signature");
+    }
+    if (!leaveColNames.includes("attachment_name")) {
+      await pool.query("ALTER TABLE leave_requests ADD COLUMN attachment_name VARCHAR(255) NULL AFTER attachment_data");
+    }
+    if (!leaveColNames.includes("attachment_mime")) {
+      await pool.query("ALTER TABLE leave_requests ADD COLUMN attachment_mime VARCHAR(64) NULL AFTER attachment_name");
+    }
+    if (!leaveColNames.includes("manager_signature")) {
+      await pool.query("ALTER TABLE leave_requests ADD COLUMN manager_signature LONGTEXT NULL AFTER admin_remarks");
+    }
+  } catch (e) {
+    console.warn("leave_requests table init warning:", e.message);
   }
 })();
 
@@ -477,7 +540,16 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
           END IF;
         END IF;
 
-        IF TIME(NEW.device_time) < '03:00:00' THEN
+        IF NEW.event = 'leave' OR LOWER(COALESCE(NEW.method, '')) = 'leave-form' THEN
+          SET NEW.event = 'leave';
+          SET NEW.attendance_slot = 'leave';
+          IF NEW.attendance_work_date IS NULL AND NEW.device_time IS NOT NULL THEN
+            SET NEW.attendance_work_date = DATE(NEW.device_time);
+          END IF;
+          IF NEW.status IS NULL OR NEW.status = '' THEN
+            SET NEW.status = 'submitted a leave form.';
+          END IF;
+        ELSEIF TIME(NEW.device_time) < '03:00:00' THEN
           SET NEW.event = 'time-out';
           SET NEW.attendance_slot = 'afternoon_time_out';
           SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time - INTERVAL 1 DAY));
@@ -604,7 +676,16 @@ const MIN_THIRTEENTH_MONTH_YEAR = 2027;
           END IF;
         END IF;
 
-        IF TIME(NEW.device_time) < '03:00:00' THEN
+        IF NEW.event = 'leave' OR LOWER(COALESCE(NEW.method, '')) = 'leave-form' THEN
+          SET NEW.event = 'leave';
+          SET NEW.attendance_slot = 'leave';
+          IF NEW.attendance_work_date IS NULL AND NEW.device_time IS NOT NULL THEN
+            SET NEW.attendance_work_date = DATE(NEW.device_time);
+          END IF;
+          IF NEW.status IS NULL OR NEW.status = '' THEN
+            SET NEW.status = 'submitted a leave form.';
+          END IF;
+        ELSEIF TIME(NEW.device_time) < '03:00:00' THEN
           SET NEW.event = 'time-out';
           SET NEW.attendance_slot = 'afternoon_time_out';
           SET NEW.attendance_work_date = IF(NEW.device_time IS NULL, NULL, DATE(NEW.device_time - INTERVAL 1 DAY));
@@ -1495,7 +1576,8 @@ async function syncDeduplicatedAttendanceToDb(payload, { logPrefix = "Attendance
   }
 
   const existingExactSet = new Set();
-  const adminSlotSet = new Set();
+  const protectedSlotSet = new Set();
+  const protectedTimeSet = new Set();
   const preservedOtMap = new Map();
   let bulkPrecheckLoaded = false;
 
@@ -1508,10 +1590,23 @@ async function syncDeduplicatedAttendanceToDb(payload, { logPrefix = "Attendance
     if (rawDates.length > 0) {
       const minDate = getPreviousDateStr(rawDates[0]);
       const maxDate = getNextDateStr(rawDates[rawDates.length - 1]);
-      const [existingRows] = await pool.query(
-        "SELECT person_id, event, device_time, attendance_work_date, method, ot_status FROM attendance WHERE device_time >= ? AND device_time <= ?",
-        [`${minDate} 00:00:00`, `${maxDate} 23:59:59`]
-      );
+      let existingRows = [];
+      try {
+        [existingRows] = await pool.query(
+          "SELECT person_id, event, device_time, attendance_work_date, method, ot_status, manually_edited FROM attendance WHERE device_time >= ? AND device_time <= ?",
+          [`${minDate} 00:00:00`, `${maxDate} 23:59:59`]
+        );
+      } catch (colErr) {
+        if (colErr.code === "ER_BAD_FIELD_ERROR" || String(colErr.message || "").includes("manually_edited")) {
+          await pool.query("ALTER TABLE attendance ADD COLUMN manually_edited TINYINT(1) NOT NULL DEFAULT 0 AFTER archived").catch(() => {});
+          [existingRows] = await pool.query(
+            "SELECT person_id, event, device_time, attendance_work_date, method, ot_status, manually_edited FROM attendance WHERE device_time >= ? AND device_time <= ?",
+            [`${minDate} 00:00:00`, `${maxDate} 23:59:59`]
+          );
+        } else {
+          throw colErr;
+        }
+      }
 
       for (const row of existingRows || []) {
         const pid = String(row.person_id || "").trim();
@@ -1526,10 +1621,17 @@ async function syncDeduplicatedAttendanceToDb(payload, { logPrefix = "Attendance
         const wDate = row.attendance_work_date
           ? String(row.attendance_work_date).slice(0, 10)
           : getWorkDateFromDeviceTime(dTime, evt);
-        if (pid && wDate) {
-          if (String(row.method || "").trim().toLowerCase() === "admin-entry" && evt) {
-            adminSlotSet.add(`${pid}|${wDate}|${evt}`);
+        const isAdminEntry = String(row.method || "").trim().toLowerCase() === "admin-entry";
+        const isManuallyEdited = Number(row.manually_edited || 0) === 1;
+        if (pid && (isAdminEntry || isManuallyEdited)) {
+          if (wDate && evt) {
+            protectedSlotSet.add(`${pid}|${wDate}|${evt}`);
           }
+          if (dTime) {
+            protectedTimeSet.add(`${pid}|${dTime}`);
+          }
+        }
+        if (pid && wDate) {
           if (row.ot_status === "approved" || row.ot_status === "denied") {
             preservedOtMap.set(`${pid}|${wDate}`, row.ot_status);
           }
@@ -1554,14 +1656,27 @@ async function syncDeduplicatedAttendanceToDb(payload, { logPrefix = "Attendance
       const workDate = getWorkDateFromDeviceTime(formattedTime, record.event);
       const rawDate = formattedTime.slice(0, 10);
 
-      // Fast-path: skip rows already stored verbatim or locked by an existing admin-entry
+      // Fast-path: skip rows already stored verbatim or locked by an existing admin-entry / manually edited row
       if (existingExactSet.has(`${pId}|${record.event}|${formattedTime}`)) {
         skippedCount += 1;
         continue;
       }
-      if (adminSlotSet.has(`${pId}|${workDate}|${record.event}`)) {
+      if (protectedSlotSet.has(`${pId}|${workDate}|${record.event}`) || protectedTimeSet.has(`${pId}|${formattedTime}`)) {
         skippedCount += 1;
         continue;
+      }
+
+      if (!bulkPrecheckLoaded) {
+        try {
+          const [lockedRows] = await pool.query(
+            "SELECT id FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?))) OR device_time = ?) AND (LOWER(COALESCE(method, '')) = 'admin-entry' OR COALESCE(manually_edited, 0) = 1) LIMIT 1",
+            [pId, record.event, workDate, `${rawDate}%`, formattedTime]
+          );
+          if (lockedRows && lockedRows.length > 0) {
+            skippedCount += 1;
+            continue;
+          }
+        } catch (_) {}
       }
 
       // Preserve existing ot_status if any record for this person/workDate was already approved or denied
@@ -1578,9 +1693,9 @@ async function syncDeduplicatedAttendanceToDb(payload, { logPrefix = "Attendance
         } catch (e) {}
       }
 
-      // Delete any previously inserted shifted timestamp for the same person and event on this work shift (never delete admin-entry)
+      // Delete any previously inserted shifted timestamp for the same person and event on this work shift (never delete admin-entry or manually edited rows)
       await pool.query(
-        "DELETE FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND device_time != ?) OR (device_time = ? AND event != ?)) AND (method IS NULL OR method != 'admin-entry')",
+        "DELETE FROM attendance WHERE person_id = ? AND ((event = ? AND (attendance_work_date = ? OR (attendance_work_date IS NULL AND device_time LIKE ?)) AND device_time != ?) OR (device_time = ? AND event != ?)) AND (method IS NULL OR method != 'admin-entry') AND COALESCE(manually_edited, 0) = 0",
         [pId, record.event, workDate, `${rawDate}%`, formattedTime, formattedTime, record.event]
       ).catch(() => {});
 
@@ -1621,7 +1736,7 @@ async function generatePayrollPeriodsFromAttendance(attendanceRows = []) {
   const payrollAttendanceCols = "id, person_id, device_time, attendance_work_date, event, status, ot_status";
   if (!Array.isArray(attendanceRows) || !attendanceRows.length) {
     const [allAttendance] = await pool.query(
-      `SELECT ${payrollAttendanceCols} FROM attendance WHERE archived = 0 ORDER BY device_time ASC`
+      `SELECT ${payrollAttendanceCols} FROM attendance WHERE archived = 0 AND (event IS NULL OR event != 'leave') ORDER BY device_time ASC`
     );
     attendanceRows = allAttendance;
   }
@@ -1647,7 +1762,7 @@ async function generatePayrollPeriodsFromAttendance(attendanceRows = []) {
     if (!person) continue;
 
     const [rows] = await pool.query(
-      `SELECT ${payrollAttendanceCols} FROM attendance WHERE person_id = ? AND archived = 0 ORDER BY device_time ASC`,
+      `SELECT ${payrollAttendanceCols} FROM attendance WHERE person_id = ? AND archived = 0 AND (event IS NULL OR event != 'leave') ORDER BY device_time ASC`,
       [personId]
     );
     if (!rows.length) continue;
@@ -3690,7 +3805,7 @@ const TABLE_SCHEMA_COLUMNS = {
   attendance: new Set([
     "id", "person_id", "name", "department", "event", "point", "method", "device_time",
     "attendance_work_date", "attendance_slot", "created_at", "status", "ot_status",
-    "archived", "photo", "notes",
+    "archived", "manually_edited", "photo", "notes",
   ]),
   department_rates: new Set([
     "department", "daily_rate", "late_penalty", "updated_at", "sss", "pag_ibig",
@@ -4261,6 +4376,13 @@ app.post("/api/db/query", async (req, res) => {
       if (table === "attendance" && itemObj.device_time) {
         itemObj.device_time = normalizeDahuaDeviceTime(itemObj.device_time);
       }
+      if (table === "attendance") {
+        if (itemObj.manually_edited !== undefined) {
+          itemObj.manually_edited = itemObj.manually_edited ? 1 : 0;
+        } else if (principal.kind === "staff" && (itemObj.device_time !== undefined || itemObj.event !== undefined)) {
+          itemObj.manually_edited = 1;
+        }
+      }
 
       const keys = Object.keys(itemObj).filter((k) => itemObj[k] !== undefined);
       if (keys.length === 0) {
@@ -4284,8 +4406,14 @@ app.post("/api/db/query", async (req, res) => {
       try {
         await pool.query(sql, params);
       } catch (err) {
-        if (table === "attendance" && (err.code === "ER_BAD_FIELD_ERROR" || String(err.message || "").includes("ot_status"))) {
-          await pool.query("ALTER TABLE `attendance` ADD COLUMN `ot_status` VARCHAR(20) NOT NULL DEFAULT 'pending' AFTER `status`").catch(() => {});
+        if (table === "attendance" && (err.code === "ER_BAD_FIELD_ERROR" || String(err.message || "").includes("ot_status") || String(err.message || "").includes("manually_edited"))) {
+          const msg = String(err.message || "");
+          if (msg.includes("manually_edited")) {
+            await pool.query("ALTER TABLE `attendance` ADD COLUMN `manually_edited` TINYINT(1) NOT NULL DEFAULT 0 AFTER `archived`").catch(() => {});
+          }
+          if (msg.includes("ot_status") || !msg.includes("manually_edited")) {
+            await pool.query("ALTER TABLE `attendance` ADD COLUMN `ot_status` VARCHAR(20) NOT NULL DEFAULT 'pending' AFTER `status`").catch(() => {});
+          }
           await pool.query(sql, params);
           return res.json({ data: stripPasswordFromResponse(table, payloadData), error: null });
         }
@@ -4722,10 +4850,11 @@ app.post("/api/face/verify", async (req, res) => {
       return res.status(503).json({ matched: false, error: "Server face verification secret is not configured." });
     }
 
-    const { descriptor } = req.body || {};
+    const { descriptor, purpose } = req.body || {};
     if (!Array.isArray(descriptor) || descriptor.length !== 128 || !descriptor.every(n => typeof n === "number" && isFinite(n))) {
       return res.status(400).json({ matched: false, error: "Invalid face descriptor: must be array of 128 numbers" });
     }
+    const normalizedPurpose = String(purpose || "scan").trim().toLowerCase() === "leave" ? "leave" : "scan";
 
     let sum = 0;
     for (let i = 0; i < 128; i++) sum += descriptor[i] * descriptor[i];
@@ -4764,9 +4893,13 @@ app.post("/api/face/verify", async (req, res) => {
 
     if (isMatched) {
       const iat = Date.now();
-      const exp = iat + 5 * 60 * 1000;
+      const scanTtlSec = Math.max(60, Number(process.env.FACE_TOKEN_TTL_SECONDS || 300) || 300);
+      const leaveTtlSec = Math.max(60, Number(process.env.LEAVE_FACE_TOKEN_TTL_SECONDS || 1800) || 1800);
+      const ttlSeconds = normalizedPurpose === "leave" ? leaveTtlSec : scanTtlSec;
+      const exp = iat + ttlSeconds * 1000;
       const tokenPayload = {
         typ: "face-scan",
+        purpose: normalizedPurpose,
         pid: bestPerson.id,
         name: bestPerson.name,
         department: bestPerson.department,
@@ -4784,6 +4917,8 @@ app.post("/api/face/verify", async (req, res) => {
           department: bestPerson.department,
         },
         token,
+        expiresAt: exp,
+        ttlSeconds,
         distance: Number(bestDist.toFixed(4)),
       });
     }
@@ -5046,6 +5181,14 @@ function getServerTodayKey() {
 }
 
 function computeAttendanceStatusServer(record, settings = {}, departmentRates = []) {
+  if (
+    String(record?.event || "").trim().toLowerCase() === "leave" ||
+    String(record?.method || "").trim().toLowerCase() === "leave-form" ||
+    String(record?.status || "").trim().toLowerCase() === "submitted a leave form."
+  ) {
+    return "submitted a leave form.";
+  }
+
   const hhmm = extractWallClockHHMMServer(record?.device_time);
   if (!hhmm) return record?.status || "present";
 
@@ -5291,7 +5434,7 @@ app.get("/api/attendance/records", requireAdmin, async (req, res) => {
 
     const whereSql = `WHERE ${clauses.join(" AND ")}`;
     const orderSql = buildAttendanceOrderSql(sortOrder);
-    const baseSelectCols = `a.id, a.person_id, COALESCE(NULLIF(p.name, ''), a.name) AS name, COALESCE(NULLIF(p.department, ''), a.department) AS department, a.event, a.method, a.point, a.device_time, a.status, a.archived`;
+    const baseSelectCols = `a.id, a.person_id, COALESCE(NULLIF(p.name, ''), a.name) AS name, COALESCE(NULLIF(p.department, ''), a.department) AS department, a.event, a.method, a.point, a.device_time, a.status, a.archived, a.notes, a.leave_request_id`;
     const fullSelectCols = isExport ? baseSelectCols : `${baseSelectCols}, a.photo`;
 
     // When filtering by dynamically computed status (on active view), evaluate status on lightweight scalar rows first
@@ -5389,6 +5532,880 @@ app.get("/api/attendance/records", requireAdmin, async (req, res) => {
   } catch (err) {
     console.error("[GET /api/attendance/records] Error:", err.message);
     return res.status(500).json({ error: { message: err.message || "Failed to load attendance records." } });
+  }
+});
+
+// ==========================================
+// ATTENDANCE SUMMARY (MONTHLY & ANNUAL) HELPERS & ROUTES
+// ==========================================
+const SUMMARY_MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const SUMMARY_DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function pad2Summary(n) {
+  return String(n).padStart(2, "0");
+}
+
+function enumeratePeriodDatesServer(startDate, endDate) {
+  const dates = [];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    return dates;
+  }
+  let cursor = startDate;
+  let guard = 0;
+  while (cursor <= endDate && guard < 370) {
+    guard += 1;
+    dates.push(cursor);
+    cursor = shiftDateKeyServer(cursor, 1);
+  }
+  return dates;
+}
+
+function formatSummaryClock12h(totalMins) {
+  if (totalMins === null || totalMins === undefined || !Number.isFinite(totalMins)) return null;
+  const wrapped = ((Math.round(totalMins) % 1440) + 1440) % 1440;
+  const h24 = Math.floor(wrapped / 60);
+  const m = wrapped % 60;
+  const suffix = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${pad2Summary(h12)}:${pad2Summary(m)} ${suffix}`;
+}
+
+function parseSummaryPeriodRange(periodStr) {
+  const match = String(periodStr || "").match(/^(\d{4}-\d{2}-\d{2})_to_(\d{4}-\d{2}-\d{2})$/);
+  if (!match) return null;
+  return { start: match[1], end: match[2] };
+}
+
+function computeAttendanceSummaryServer({
+  mode = "monthly",
+  year,
+  month,
+  todayYmd = null,
+  persons = [],
+  attendanceRows = [],
+  approvedLeaves = [],
+  holidays = [],
+  departmentRates = [],
+  settings = {},
+  payrollPeriods = [],
+  search = "",
+  department = "",
+  personId = null,
+  includeBreakdown = false,
+} = {}) {
+  const nowManila = getManilaNowParts(new Date());
+  const effectiveToday = /^\d{4}-\d{2}-\d{2}$/.test(String(todayYmd || ""))
+    ? String(todayYmd)
+    : nowManila.dateYmd;
+
+  const normalizedMode = String(mode || "monthly").toLowerCase() === "annual" ? "annual" : "monthly";
+  const resolvedYear = Math.min(2100, Math.max(2000, parseInt(year, 10) || Number(effectiveToday.slice(0, 4))));
+  const resolvedMonth = Math.min(12, Math.max(1, parseInt(month, 10) || Number(effectiveToday.slice(5, 7))));
+
+  let startDate;
+  let endDate;
+  let periodLabel;
+  if (normalizedMode === "annual") {
+    startDate = `${resolvedYear}-01-01`;
+    endDate = `${resolvedYear}-12-31`;
+    periodLabel = `${resolvedYear}`;
+  } else {
+    const lastDay = new Date(Date.UTC(resolvedYear, resolvedMonth, 0)).getUTCDate();
+    startDate = `${resolvedYear}-${pad2Summary(resolvedMonth)}-01`;
+    endDate = `${resolvedYear}-${pad2Summary(resolvedMonth)}-${pad2Summary(lastDay)}`;
+    periodLabel = `${SUMMARY_MONTH_NAMES[resolvedMonth - 1]} ${resolvedYear}`;
+  }
+
+  const allPeriodDates = enumeratePeriodDatesServer(startDate, endDate);
+
+  // Build department rates map
+  const deptRateMap = new Map();
+  for (const dr of departmentRates || []) {
+    const key = String(dr?.department || "").trim().toLowerCase();
+    if (key) deptRateMap.set(key, dr);
+  }
+
+  const globalMorningStart = parseClockMinutesServer(String(settings?.morning_start || "08:00").slice(0, 5)) || 480;
+  const globalAfternoonStart = parseClockMinutesServer(String(settings?.afternoon_start || "13:00").slice(0, 5)) || 780;
+  const globalAfternoonEnd = parseClockMinutesServer(String(settings?.afternoon_end || "17:00").slice(0, 5)) || 1020;
+  const morningGrace = Math.max(
+    0,
+    Number(settings?.morning_late_minutes ?? settings?.morning_grace_minutes ?? 0) || 0
+  );
+  const afternoonGrace = Math.max(
+    0,
+    Number.isFinite(Number(settings?.afternoon_grace_minutes))
+      ? Number(settings.afternoon_grace_minutes)
+      : 0
+  );
+
+  // Group payroll period waiver flags by person_id
+  const waiversByPerson = new Map();
+  for (const pp of payrollPeriods || []) {
+    const pid = String(pp?.person_id ?? "").trim();
+    const range = parseSummaryPeriodRange(pp?.period);
+    if (!pid || !range) continue;
+    if (range.end < startDate || range.start > endDate) continue;
+    if (!waiversByPerson.has(pid)) waiversByPerson.set(pid, []);
+    waiversByPerson.get(pid).push({
+      start: range.start,
+      end: range.end,
+      waiveEarlyIn: Number(pp?.waive_early_in || 0) === 1,
+      waiveOvertime: Number(pp?.waive_overtime || 0) === 1,
+    });
+  }
+
+  // Group valid attendance rows by person_id -> workDate
+  const attByPersonDate = new Map();
+  for (const row of attendanceRows || []) {
+    if (!row || Number(row.archived || 0) === 1) continue;
+    const ev = String(row.event || "").trim().toLowerCase();
+    const method = String(row.method || "").trim().toLowerCase();
+    if (ev === "leave" || method === "leave-form") continue;
+
+    const pid = String(row.person_id ?? "").trim();
+    if (!pid) continue;
+    const workDate = resolveAttendanceWorkDateServer(row);
+    if (!workDate || workDate < startDate || workDate > endDate) continue;
+
+    const clock = extractWallClockPartsServer(row.device_time);
+    if (!clock) continue;
+    const rawMins = clock.hour * 60 + clock.minute;
+    const sortMins = clock.hour < 3 ? rawMins + 1440 : rawMins;
+
+    if (!attByPersonDate.has(pid)) attByPersonDate.set(pid, new Map());
+    const dayMap = attByPersonDate.get(pid);
+    if (!dayMap.has(workDate)) dayMap.set(workDate, []);
+    dayMap.get(workDate).push({
+      ...row,
+      workDate,
+      rawMins,
+      sortMins,
+      clockHour: clock.hour,
+      clockMinute: clock.minute,
+    });
+  }
+
+  // Group approved leaves by person_id
+  const leavesByPerson = new Map();
+  for (const lr of approvedLeaves || []) {
+    if (!lr || Number(lr.archived || 0) === 1) continue;
+    if (String(lr.status || "").trim().toLowerCase() !== "approved") continue;
+    const pid = String(lr.person_id ?? "").trim();
+    if (!pid) continue;
+    if (!leavesByPerson.has(pid)) leavesByPerson.set(pid, []);
+    leavesByPerson.get(pid).push(lr);
+  }
+
+  // Filter target persons
+  const searchLower = String(search || "").trim().toLowerCase();
+  const deptFilterLower = String(department || "").trim().toLowerCase();
+  const targetPid = personId !== null && personId !== undefined && String(personId).trim() !== ""
+    ? String(personId).trim()
+    : null;
+
+  const departmentSet = new Set();
+  const filteredPersons = [];
+
+  for (const p of persons || []) {
+    if (!p || p.id === undefined || p.id === null) continue;
+    const pid = String(p.id).trim();
+    const dept = String(p.department || "").trim();
+    if (dept) departmentSet.add(dept);
+
+    if (targetPid && pid !== targetPid) continue;
+    if (deptFilterLower && dept.toLowerCase() !== deptFilterLower) continue;
+    if (searchLower) {
+      const nameStr = String(p.name || "").toLowerCase();
+      if (!nameStr.includes(searchLower) && !pid.toLowerCase().includes(searchLower)) {
+        continue;
+      }
+    }
+    filteredPersons.push(p);
+  }
+
+  filteredPersons.sort((a, b) =>
+    String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" })
+  );
+
+  const rows = [];
+
+  for (const person of filteredPersons) {
+    const pid = String(person.id).trim();
+    const empDept = String(person.department || "").trim();
+    const empDeptLower = empDept.toLowerCase();
+    const isUtility = empDeptLower === "utility";
+    const deptRate = deptRateMap.get(empDeptLower) || null;
+
+    const morningStartMins =
+      deptRate?.has_custom_workhours && deptRate.morning_start
+        ? parseClockMinutesServer(String(deptRate.morning_start).slice(0, 5))
+        : isUtility
+        ? 420
+        : globalMorningStart;
+
+    const onTimeUntilMins =
+      deptRate?.has_custom_workhours && deptRate.on_time_until
+        ? parseClockMinutesServer(String(deptRate.on_time_until).slice(0, 5))
+        : isUtility
+        ? 480
+        : null;
+
+    const afternoonStartMins =
+      deptRate?.has_custom_workhours && deptRate.afternoon_start
+        ? parseClockMinutesServer(String(deptRate.afternoon_start).slice(0, 5))
+        : globalAfternoonStart;
+
+    const afternoonEndMins =
+      deptRate?.has_custom_workhours && deptRate.afternoon_end
+        ? parseClockMinutesServer(String(deptRate.afternoon_end).slice(0, 5))
+        : isUtility
+        ? 1020
+        : globalAfternoonEnd;
+
+    // Build applicable holiday map for this employee
+    const holidayByDate = new Map();
+    for (const h of holidays || []) {
+      const hDate = extractDateKeyServer(h?.date || h?.holiday_date);
+      if (!hDate || hDate < startDate || hDate > endDate) continue;
+      const hDept = String(h?.department || "").trim().toLowerCase();
+      if (hDept && hDept !== empDeptLower) continue;
+      holidayByDate.set(hDate, {
+        date: hDate,
+        type: h?.type || "Holiday",
+        description: h?.description || h?.type || "Holiday",
+      });
+    }
+
+    // Build approved leave map by date for this employee
+    const leaveByDate = new Map();
+    for (const lr of leavesByPerson.get(pid) || []) {
+      const lStart = extractDateKeyServer(lr.start_date);
+      const lEnd = extractDateKeyServer(lr.end_date || lr.start_date);
+      if (!lStart || !lEnd || lStart > endDate || lEnd < startDate) continue;
+      const overlapStart = lStart > startDate ? lStart : startDate;
+      const overlapEnd = lEnd < endDate ? lEnd : endDate;
+      if (overlapStart > overlapEnd) continue;
+
+      const leaveTypeRaw = String(lr.leave_type || "Leave").trim();
+      const isUnpaid = leaveTypeRaw.toLowerCase() === "time off without pay";
+      const displayType =
+        leaveTypeRaw === "Other" && lr.other_leave_type
+          ? `Other (${lr.other_leave_type})`
+          : leaveTypeRaw;
+      const durationType = String(lr.duration_type || "full_day").toLowerCase();
+      const isSingleDay = lStart === lEnd;
+      const isHalfDay = isSingleDay && durationType !== "full_day";
+      const dayFraction = isHalfDay ? 0.5 : 1;
+
+      const leaveDates = enumeratePeriodDatesServer(overlapStart, overlapEnd);
+      for (const dStr of leaveDates) {
+        const dow = getYmdDayOfWeekServer(dStr);
+        const isWknd = dow === 0 || dow === 6;
+        if (!isWknd || isSingleDay) {
+          leaveByDate.set(dStr, {
+            id: lr.id,
+            leaveType: displayType,
+            isUnpaid,
+            durationType,
+            dayFraction,
+            label: isUnpaid
+              ? isHalfDay
+                ? `Unpaid Leave (${durationType === "half_day_am" ? "AM" : "PM"})`
+                : "Unpaid Leave"
+              : isHalfDay
+              ? `${displayType} (${durationType === "half_day_am" ? "AM" : "PM"})`
+              : displayType,
+          });
+        }
+      }
+    }
+
+    const personDayMap = attByPersonDate.get(pid) || new Map();
+    const personWaivers = waiversByPerson.get(pid) || [];
+
+    const getWaiverForDate = (dateYmd) => {
+      for (const w of personWaivers) {
+        if (dateYmd >= w.start && dateYmd <= w.end) return w;
+      }
+      return { waiveEarlyIn: false, waiveOvertime: false };
+    };
+
+    let presentDays = 0;
+    let confirmedAbsences = 0;
+    let paidLeaveDays = 0;
+    let unpaidLeaveDays = 0;
+    let scheduledWorkdays = 0;
+    let daysOffCount = 0;
+    let holidaysCount = 0;
+    let lateMinutes = 0;
+    let lateCount = 0;
+    let earlyOutMinutes = 0;
+    let earlyOutCount = 0;
+    let approvedOtMinutes = 0;
+    let pendingOtMinutes = 0;
+    let payableOtMinutes = 0;
+
+    const dailyBreakdown = [];
+    const monthlyBuckets = normalizedMode === "annual" && includeBreakdown
+      ? Array.from({ length: 12 }, (_, idx) => ({
+          month: idx + 1,
+          monthName: SUMMARY_MONTH_NAMES[idx],
+          presentDays: 0,
+          confirmedAbsences: 0,
+          paidLeaveDays: 0,
+          unpaidLeaveDays: 0,
+          scheduledWorkdays: 0,
+          daysOffCount: 0,
+          holidaysCount: 0,
+          regularMinutes: 0,
+          lateMinutes: 0,
+          earlyOutMinutes: 0,
+          approvedOtMinutes: 0,
+          payableOtMinutes: 0,
+          workedMinutes: 0,
+        }))
+      : null;
+
+    for (const dateYmd of allPeriodDates) {
+      const dow = getYmdDayOfWeekServer(dateYmd);
+      const isWeekend = dow === 0 || dow === 6;
+      const holidayInfo = holidayByDate.get(dateYmd) || null;
+      const leaveInfo = leaveByDate.get(dateYmd) || null;
+      const dayPunches = personDayMap.get(dateYmd) || null;
+      const mBucket = monthlyBuckets ? monthlyBuckets[Number(dateYmd.slice(5, 7)) - 1] : null;
+
+      if (leaveInfo) {
+        if (leaveInfo.isUnpaid) {
+          unpaidLeaveDays += leaveInfo.dayFraction;
+          if (mBucket) mBucket.unpaidLeaveDays += leaveInfo.dayFraction;
+        } else {
+          paidLeaveDays += leaveInfo.dayFraction;
+          if (mBucket) mBucket.paidLeaveDays += leaveInfo.dayFraction;
+        }
+      }
+
+      if (isWeekend) {
+        daysOffCount += 1;
+        if (mBucket) mBucket.daysOffCount += 1;
+      } else if (holidayInfo) {
+        holidaysCount += 1;
+        if (mBucket) mBucket.holidaysCount += 1;
+      } else {
+        scheduledWorkdays += 1;
+        if (mBucket) mBucket.scheduledWorkdays += 1;
+      }
+
+      let dayCredit = 0;
+      let dayLateMins = 0;
+      let dayEarlyOutMins = 0;
+      let dayRawOtMins = 0;
+      let dayApprovedOtMins = 0;
+      let dayPayableOtMins = 0;
+      let dayOtStatus = null;
+      let displayTimeIn = null;
+      let displayTimeOut = null;
+      let dayStatus = "rest_day";
+
+      if (dayPunches && dayPunches.length > 0) {
+        dayPunches.sort((a, b) => a.sortMins - b.sortMins);
+
+        let morningInMins = null;
+        let morningOutMins = null;
+        let afternoonInMins = null;
+        let afternoonOutMins = null;
+
+        for (const r of dayPunches) {
+          const isExplicitTimeOut = String(r.event || "").trim().toLowerCase() === "time-out";
+          const isExplicitTimeIn = String(r.event || "").trim().toLowerCase() === "time-in";
+
+          if (r.clockHour < 3) {
+            afternoonOutMins = r.rawMins;
+          } else if (r.clockHour < 12) {
+            if (morningInMins === null && !isExplicitTimeOut) {
+              morningInMins = r.rawMins;
+            } else {
+              morningOutMins = r.rawMins;
+            }
+          } else if (isExplicitTimeIn && morningInMins === null && afternoonInMins === null) {
+            afternoonInMins = r.rawMins;
+          } else {
+            afternoonOutMins = r.rawMins;
+          }
+        }
+
+        const hasMorning = morningInMins !== null || morningOutMins !== null;
+        const hasAfternoon = afternoonOutMins !== null || afternoonInMins !== null;
+
+        if (hasMorning && hasAfternoon) dayCredit = 1;
+        else if (hasMorning || hasAfternoon) dayCredit = 0.5;
+
+        presentDays += dayCredit;
+        if (mBucket) mBucket.presentDays += dayCredit;
+
+        // Display Time In / Time Out (mirrors attendanceDetails.js)
+        if (dayPunches.length >= 2) {
+          displayTimeIn = formatSummaryClock12h(dayPunches[0].rawMins);
+          displayTimeOut = formatSummaryClock12h(dayPunches[dayPunches.length - 1].rawMins);
+        } else {
+          const only = dayPunches[0];
+          const isExplicitOut = String(only.event || "").trim().toLowerCase() === "time-out";
+          if (only.clockHour >= 3 && !isExplicitOut && (String(only.event || "").toLowerCase() === "time-in" || only.clockHour < 12)) {
+            displayTimeIn = formatSummaryClock12h(only.rawMins);
+          } else {
+            displayTimeOut = formatSummaryClock12h(only.rawMins);
+          }
+        }
+
+        // Late calculation
+        if (morningInMins !== null) {
+          const lateCutoff = onTimeUntilMins !== null ? onTimeUntilMins : morningStartMins;
+          if (morningInMins > lateCutoff + morningGrace) {
+            dayLateMins = Math.max(1, morningInMins - lateCutoff);
+          }
+        } else if (afternoonInMins !== null) {
+          if (afternoonInMins > afternoonStartMins + morningGrace) {
+            dayLateMins = Math.max(1, afternoonInMins - afternoonStartMins);
+          }
+        }
+
+        if (dayLateMins > 0) {
+          lateMinutes += dayLateMins;
+          lateCount += 1;
+          if (mBucket) mBucket.lateMinutes += dayLateMins;
+        }
+
+        // Early Clock-out calculation (non-overnight checkout before afternoon_end)
+        const checkoutMins = afternoonOutMins !== null ? afternoonOutMins : morningOutMins;
+        if (checkoutMins !== null && checkoutMins >= 3 * 60 && checkoutMins < afternoonEndMins) {
+          dayEarlyOutMins = afternoonEndMins - checkoutMins;
+          earlyOutMinutes += dayEarlyOutMins;
+          earlyOutCount += 1;
+          if (mBucket) mBucket.earlyOutMinutes += dayEarlyOutMins;
+        }
+
+        // Overtime calculation (Early-In OT + Afternoon Out OT)
+        let earlyInOtMins = 0;
+        if (morningInMins !== null && morningInMins >= 3 * 60) {
+          if (onTimeUntilMins !== null) {
+            if (morningInMins < morningStartMins - 30) {
+              earlyInOtMins = morningStartMins - morningInMins;
+            }
+          } else if (morningInMins <= 7 * 60 && morningInMins < morningStartMins) {
+            earlyInOtMins = morningStartMins - morningInMins;
+          }
+        }
+
+        let afterOtMins = 0;
+        if (afternoonOutMins !== null) {
+          const effectiveOut = afternoonOutMins < 3 * 60 ? afternoonOutMins + 1440 : afternoonOutMins;
+          if (effectiveOut >= 17 * 60 + 31 && effectiveOut > afternoonEndMins) {
+            const diff = effectiveOut - afternoonEndMins;
+            if (diff > afternoonGrace) {
+              afterOtMins = diff;
+            }
+          }
+        }
+
+        dayRawOtMins = earlyInOtMins + afterOtMins;
+        if (dayPunches.some((r) => String(r.ot_status || "").toLowerCase() === "approved")) {
+          dayOtStatus = "approved";
+        } else if (dayPunches.some((r) => String(r.ot_status || "").toLowerCase() === "denied")) {
+          dayOtStatus = "denied";
+        } else {
+          dayOtStatus = "pending";
+        }
+
+        if (dayRawOtMins > 0) {
+          if (dayOtStatus === "approved") {
+            dayApprovedOtMins = dayRawOtMins;
+            approvedOtMinutes += dayApprovedOtMins;
+
+            const waiver = getWaiverForDate(dateYmd);
+            if (waiver.waiveOvertime) {
+              dayPayableOtMins = 0;
+            } else if (waiver.waiveEarlyIn) {
+              dayPayableOtMins = afterOtMins;
+            } else {
+              dayPayableOtMins = dayRawOtMins;
+            }
+            payableOtMinutes += dayPayableOtMins;
+
+            if (mBucket) {
+              mBucket.approvedOtMinutes += dayApprovedOtMins;
+              mBucket.payableOtMinutes += dayPayableOtMins;
+            }
+          } else if (dayOtStatus === "pending") {
+            pendingOtMinutes += dayRawOtMins;
+          }
+        }
+
+        dayStatus = dayCredit >= 1 ? "present" : "half_day";
+      } else if (leaveInfo && leaveInfo.dayFraction >= 1) {
+        dayStatus = leaveInfo.isUnpaid ? "unpaid_leave" : "paid_leave";
+      } else if (holidayInfo) {
+        dayStatus = "holiday";
+      } else if (isWeekend) {
+        dayStatus = "rest_day";
+      } else if (dateYmd < effectiveToday) {
+        confirmedAbsences += 1;
+        if (mBucket) mBucket.confirmedAbsences += 1;
+        dayStatus = "absent";
+      } else {
+        dayStatus = "upcoming";
+      }
+
+      if (includeBreakdown) {
+        dailyBreakdown.push({
+          date: dateYmd,
+          dayOfWeek: SUMMARY_DAY_NAMES[dow] || "",
+          status: dayStatus,
+          timeIn: displayTimeIn,
+          timeOut: displayTimeOut,
+          dayCredit,
+          lateMinutes: dayLateMins,
+          earlyOutMinutes: dayEarlyOutMins,
+          otMinutes: dayRawOtMins,
+          approvedOtMinutes: dayApprovedOtMins,
+          payableOtMinutes: dayPayableOtMins,
+          otStatus: dayRawOtMins > 0 ? dayOtStatus : null,
+          leaveLabel: leaveInfo ? leaveInfo.label : null,
+          holidayName: holidayInfo ? holidayInfo.description : null,
+        });
+      }
+    }
+
+    presentDays = Math.round(presentDays * 100) / 100;
+    paidLeaveDays = Math.round(paidLeaveDays * 100) / 100;
+    unpaidLeaveDays = Math.round(unpaidLeaveDays * 100) / 100;
+    const regularMinutes = Math.round(presentDays * 8 * 60);
+    const workedMinutes = regularMinutes + approvedOtMinutes;
+
+    if (monthlyBuckets) {
+      for (const mb of monthlyBuckets) {
+        mb.presentDays = Math.round(mb.presentDays * 100) / 100;
+        mb.paidLeaveDays = Math.round(mb.paidLeaveDays * 100) / 100;
+        mb.unpaidLeaveDays = Math.round(mb.unpaidLeaveDays * 100) / 100;
+        mb.regularMinutes = Math.round(mb.presentDays * 8 * 60);
+        mb.workedMinutes = mb.regularMinutes + mb.approvedOtMinutes;
+      }
+    }
+
+    const rowObj = {
+      personId: pid,
+      name: person.name || `Employee #${pid}`,
+      department: empDept || "",
+      presentDays,
+      confirmedAbsences,
+      paidLeaveDays,
+      unpaidLeaveDays,
+      scheduledWorkdays,
+      daysOffCount,
+      holidaysCount,
+      regularMinutes,
+      lateMinutes,
+      lateCount,
+      earlyOutMinutes,
+      earlyOutCount,
+      approvedOtMinutes,
+      pendingOtMinutes,
+      payableOtMinutes,
+      workedMinutes,
+    };
+
+    if (includeBreakdown) {
+      rowObj.dailyBreakdown = dailyBreakdown;
+      if (monthlyBuckets) rowObj.monthlyBreakdown = monthlyBuckets;
+    }
+
+    rows.push(rowObj);
+  }
+
+  const totals = rows.reduce(
+    (acc, r) => {
+      acc.employeeCount += 1;
+      acc.presentDays = Math.round((acc.presentDays + r.presentDays) * 100) / 100;
+      acc.confirmedAbsences += r.confirmedAbsences;
+      acc.paidLeaveDays = Math.round((acc.paidLeaveDays + r.paidLeaveDays) * 100) / 100;
+      acc.unpaidLeaveDays = Math.round((acc.unpaidLeaveDays + r.unpaidLeaveDays) * 100) / 100;
+      acc.scheduledWorkdays += r.scheduledWorkdays;
+      acc.daysOffCount += r.daysOffCount;
+      acc.holidaysCount += r.holidaysCount;
+      acc.regularMinutes += r.regularMinutes;
+      acc.lateMinutes += r.lateMinutes;
+      acc.lateCount += r.lateCount;
+      acc.earlyOutMinutes += r.earlyOutMinutes;
+      acc.earlyOutCount += r.earlyOutCount;
+      acc.approvedOtMinutes += r.approvedOtMinutes;
+      acc.pendingOtMinutes += r.pendingOtMinutes;
+      acc.payableOtMinutes += r.payableOtMinutes;
+      acc.workedMinutes += r.workedMinutes;
+      return acc;
+    },
+    {
+      employeeCount: 0,
+      presentDays: 0,
+      confirmedAbsences: 0,
+      paidLeaveDays: 0,
+      unpaidLeaveDays: 0,
+      scheduledWorkdays: 0,
+      daysOffCount: 0,
+      holidaysCount: 0,
+      regularMinutes: 0,
+      lateMinutes: 0,
+      lateCount: 0,
+      earlyOutMinutes: 0,
+      earlyOutCount: 0,
+      approvedOtMinutes: 0,
+      pendingOtMinutes: 0,
+      payableOtMinutes: 0,
+      workedMinutes: 0,
+    }
+  );
+
+  return {
+    period: {
+      mode: normalizedMode,
+      year: resolvedYear,
+      month: normalizedMode === "monthly" ? resolvedMonth : null,
+      startDate,
+      endDate,
+      label: periodLabel,
+      todayYmd: effectiveToday,
+    },
+    departments: Array.from(departmentSet).sort((a, b) => a.localeCompare(b)),
+    rows,
+    totals,
+  };
+}
+
+// GET /api/attendance/summary — Monthly & Annual Attendance Summary (zero photo blobs)
+app.get("/api/attendance/summary", requireAdmin, async (req, res) => {
+  try {
+    const nowManila = getManilaNowParts(new Date());
+    const mode = String(req.query.mode || "monthly").toLowerCase() === "annual" ? "annual" : "monthly";
+    const year = Math.min(2100, Math.max(2000, parseInt(req.query.year, 10) || Number(nowManila.dateYmd.slice(0, 4))));
+    const month = Math.min(12, Math.max(1, parseInt(req.query.month, 10) || Number(nowManila.dateYmd.slice(5, 7))));
+    const search = String(req.query.search || "").trim();
+    const department = String(req.query.department || "").trim();
+
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const startDate = mode === "annual" ? `${year}-01-01` : `${year}-${pad2Summary(month)}-01`;
+    const endDate = mode === "annual" ? `${year}-12-31` : `${year}-${pad2Summary(month)}-${pad2Summary(lastDay)}`;
+    const nextDayAfterEnd = shiftDateKeyServer(endDate, 1);
+
+    const [
+      [personRows],
+      [attendanceRows],
+      [deptRateRows],
+      [settingsRows],
+      [holidayRows],
+      approvedLeaveRows,
+      payrollPeriodRows,
+      yearRangeRows,
+    ] = await Promise.all([
+      pool.query(
+        `SELECT id, name, department, role, archived
+         FROM persons
+         WHERE (archived = 0 OR archived IS NULL)
+           AND LOWER(COALESCE(role, 'employee')) = 'employee'
+         ORDER BY name ASC`
+      ),
+      pool.query(
+        `SELECT id, person_id, name, department, event, method, device_time, attendance_work_date, status, ot_status, archived
+         FROM attendance
+         WHERE (archived IS NULL OR archived = 0)
+           AND (event IS NULL OR event != 'leave')
+           AND (method IS NULL OR LOWER(method) != 'leave-form')
+           AND device_time >= ?
+           AND device_time <= ?
+         ORDER BY device_time ASC, id ASC`,
+        [`${startDate} 00:00:00`, `${nextDayAfterEnd} 03:00:00`]
+      ),
+      pool.query(
+        "SELECT department, has_custom_workhours, morning_start, morning_end, afternoon_start, afternoon_end, on_time_until FROM department_rates"
+      ),
+      pool.query("SELECT * FROM settings WHERE id = 1 LIMIT 1"),
+      pool.query(
+        "SELECT date, type, department, description FROM holidays WHERE date >= ? AND date <= ?",
+        [startDate, endDate]
+      ),
+      pool
+        .query(
+          `SELECT id, person_id, leave_type, other_leave_type, start_date, end_date, duration_type, total_days, status, archived
+           FROM leave_requests
+           WHERE status = 'approved'
+             AND (archived IS NULL OR archived = 0)
+             AND start_date <= ?
+             AND end_date >= ?`,
+          [endDate, startDate]
+        )
+        .then(([rows]) => rows || [])
+        .catch(() => []),
+      pool
+        .query(
+          `SELECT person_id, period, waive_early_in, waive_overtime
+           FROM payroll_periods
+           WHERE period LIKE ? OR period LIKE ?`,
+          [`${year}-%`, `%_to_${year}-%`]
+        )
+        .then(([rows]) => rows || [])
+        .catch(() => []),
+      pool
+        .query(
+          "SELECT MIN(YEAR(device_time)) AS min_year, MAX(YEAR(device_time)) AS max_year FROM attendance WHERE device_time IS NOT NULL"
+        )
+        .then(([rows]) => rows || [])
+        .catch(() => []),
+    ]);
+
+    const currentYear = Number(nowManila.dateYmd.slice(0, 4));
+    const minY = Math.min(currentYear, Number(yearRangeRows?.[0]?.min_year) || currentYear);
+    const maxY = Math.max(currentYear, year, Number(yearRangeRows?.[0]?.max_year) || currentYear);
+    const availableYears = [];
+    for (let y = maxY; y >= minY; y -= 1) {
+      availableYears.push(y);
+    }
+
+    const summary = computeAttendanceSummaryServer({
+      mode,
+      year,
+      month,
+      todayYmd: nowManila.dateYmd,
+      persons: personRows || [],
+      attendanceRows: attendanceRows || [],
+      approvedLeaves: approvedLeaveRows,
+      holidays: holidayRows || [],
+      departmentRates: deptRateRows || [],
+      settings: (settingsRows && settingsRows[0]) || {},
+      payrollPeriods: payrollPeriodRows,
+      search,
+      department,
+      includeBreakdown: false,
+    });
+
+    return res.json({
+      ...summary,
+      availableYears,
+    });
+  } catch (err) {
+    console.error("[GET /api/attendance/summary] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to compute attendance summary." } });
+  }
+});
+
+// GET /api/attendance/summary/breakdown — Per-employee daily (or monthly+daily) breakdown
+app.get("/api/attendance/summary/breakdown", requireAdmin, async (req, res) => {
+  try {
+    const personId = String(req.query.personId || "").trim();
+    if (!personId) {
+      return res.status(400).json({ error: { message: "personId is required." } });
+    }
+
+    const nowManila = getManilaNowParts(new Date());
+    const mode = String(req.query.mode || "monthly").toLowerCase() === "annual" ? "annual" : "monthly";
+    const year = Math.min(2100, Math.max(2000, parseInt(req.query.year, 10) || Number(nowManila.dateYmd.slice(0, 4))));
+    const month = Math.min(12, Math.max(1, parseInt(req.query.month, 10) || Number(nowManila.dateYmd.slice(5, 7))));
+
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const startDate = mode === "annual" ? `${year}-01-01` : `${year}-${pad2Summary(month)}-01`;
+    const endDate = mode === "annual" ? `${year}-12-31` : `${year}-${pad2Summary(month)}-${pad2Summary(lastDay)}`;
+    const nextDayAfterEnd = shiftDateKeyServer(endDate, 1);
+
+    const [
+      [personRows],
+      [attendanceRows],
+      [deptRateRows],
+      [settingsRows],
+      [holidayRows],
+      approvedLeaveRows,
+      payrollPeriodRows,
+    ] = await Promise.all([
+      pool.query("SELECT id, name, department, role, archived FROM persons WHERE id = ? LIMIT 1", [personId]),
+      pool.query(
+        `SELECT id, person_id, name, department, event, method, device_time, attendance_work_date, status, ot_status, archived
+         FROM attendance
+         WHERE person_id = ?
+           AND (archived IS NULL OR archived = 0)
+           AND (event IS NULL OR event != 'leave')
+           AND (method IS NULL OR LOWER(method) != 'leave-form')
+           AND device_time >= ?
+           AND device_time <= ?
+         ORDER BY device_time ASC, id ASC`,
+        [personId, `${startDate} 00:00:00`, `${nextDayAfterEnd} 03:00:00`]
+      ),
+      pool.query(
+        "SELECT department, has_custom_workhours, morning_start, morning_end, afternoon_start, afternoon_end, on_time_until FROM department_rates"
+      ),
+      pool.query("SELECT * FROM settings WHERE id = 1 LIMIT 1"),
+      pool.query(
+        "SELECT date, type, department, description FROM holidays WHERE date >= ? AND date <= ?",
+        [startDate, endDate]
+      ),
+      pool
+        .query(
+          `SELECT id, person_id, leave_type, other_leave_type, start_date, end_date, duration_type, total_days, status, archived
+           FROM leave_requests
+           WHERE person_id = ?
+             AND status = 'approved'
+             AND (archived IS NULL OR archived = 0)
+             AND start_date <= ?
+             AND end_date >= ?`,
+          [personId, endDate, startDate]
+        )
+        .then(([rows]) => rows || [])
+        .catch(() => []),
+      pool
+        .query(
+          `SELECT person_id, period, waive_early_in, waive_overtime
+           FROM payroll_periods
+           WHERE person_id = ? AND (period LIKE ? OR period LIKE ?)`,
+          [personId, `${year}-%`, `%_to_${year}-%`]
+        )
+        .then(([rows]) => rows || [])
+        .catch(() => []),
+    ]);
+
+    if (!personRows || personRows.length === 0) {
+      return res.status(404).json({ error: { message: "Employee not found." } });
+    }
+
+    const result = computeAttendanceSummaryServer({
+      mode,
+      year,
+      month,
+      todayYmd: nowManila.dateYmd,
+      persons: personRows,
+      attendanceRows: attendanceRows || [],
+      approvedLeaves: approvedLeaveRows,
+      holidays: holidayRows || [],
+      departmentRates: deptRateRows || [],
+      settings: (settingsRows && settingsRows[0]) || {},
+      payrollPeriods: payrollPeriodRows,
+      personId,
+      includeBreakdown: true,
+    });
+
+    return res.json({
+      period: result.period,
+      employee: result.rows[0] || null,
+    });
+  } catch (err) {
+    console.error("[GET /api/attendance/summary/breakdown] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load employee attendance breakdown." } });
   }
 });
 
@@ -5790,11 +6807,12 @@ app.get("/api/payroll/period-data", requireAdmin, async (req, res) => {
 
     const attendanceWindow = computePayrollAttendanceWindowServer(startDate, endDate, holidays);
 
-    const [[attendanceRows], [payrollPeriodRows], [expenseRows]] = await Promise.all([
+    const [[attendanceRows], [payrollPeriodRows], [expenseRows], approvedLeaveRows] = await Promise.all([
       pool.query(
         `SELECT id, person_id, name, event, method, device_time, attendance_work_date, status, ot_status, archived
          FROM attendance
          WHERE device_time >= ? AND device_time <= ?
+           AND (event IS NULL OR event != 'leave')
          ORDER BY device_time ASC, id ASC`,
         [attendanceWindow.from, attendanceWindow.to]
       ),
@@ -5809,6 +6827,24 @@ app.get("/api/payroll/period-data", requireAdmin, async (req, res) => {
             OR (expense_date IS NULL AND created_at >= ? AND created_at <= ?)`,
         [periodKey, startDate, endDate, `${startDate} 00:00:00`, `${endDate} 23:59:59`]
       ),
+      pool
+        .query(
+          `SELECT id, person_id, employee_name, department, leave_type, other_leave_type,
+                  start_date, end_date, duration_type, total_days, status
+           FROM leave_requests
+           WHERE (archived = 0 OR archived IS NULL)
+             AND LOWER(COALESCE(status, 'submitted')) = 'approved'
+             AND start_date <= ? AND end_date >= ?
+           ORDER BY start_date ASC, id ASC`,
+          [endDate, startDate]
+        )
+        .then(([rows]) => (Array.isArray(rows) ? rows.map(normalizeLeaveRowServer) : []))
+        .catch((leaveErr) => {
+          if (leaveErr?.code !== "ER_NO_SUCH_TABLE") {
+            console.warn("[GET /api/payroll/period-data] leave_requests query warning:", leaveErr.message);
+          }
+          return [];
+        }),
     ]);
 
     const responsePayload = {
@@ -5817,6 +6853,7 @@ app.get("/api/payroll/period-data", requireAdmin, async (req, res) => {
       attendance: attendanceRows || [],
       payrollPeriods: payrollPeriodRows || [],
       expenses: expenseRows || [],
+      approvedLeaves: approvedLeaveRows || [],
     };
     if (meta) {
       responsePayload.meta = meta;
@@ -5976,18 +7013,18 @@ app.get("/api/dashboard/summary", requireAdmin, async (req, res) => {
         pool.query(
           `SELECT LEFT(device_time, 10) AS day_key, COUNT(*) AS cnt
            FROM attendance
-           WHERE device_time >= ? AND (archived IS NULL OR archived = 0)
+           WHERE device_time >= ? AND (archived IS NULL OR archived = 0) AND (event IS NULL OR event != 'leave')
            GROUP BY LEFT(device_time, 10)`,
           [twelveMonthsKey]
         ),
         pool.query(
           `SELECT COUNT(*) AS total
            FROM attendance
-           WHERE device_time >= ? AND (archived IS NULL OR archived = 0)`,
+           WHERE device_time >= ? AND (archived IS NULL OR archived = 0) AND (event IS NULL OR event != 'leave')`,
           [sixMonthsKey]
         ),
         pool.query(
-          `SELECT id, device_time, person_id, name, department, event, status, method, point, photo
+          `SELECT id, device_time, person_id, name, department, event, status, method, point, photo, notes, leave_request_id
            FROM attendance
            WHERE device_time >= ? AND device_time <= ? AND (archived IS NULL OR archived = 0)
            ORDER BY device_time DESC, id DESC`,
@@ -6375,7 +7412,7 @@ app.get("/api/persons/list", requireAdmin, async (req, res) => {
       pool.query(
         `SELECT person_id, event, device_time
          FROM attendance
-         WHERE device_time >= ? AND device_time <= ? AND (archived IS NULL OR archived = 0)`,
+         WHERE device_time >= ? AND device_time <= ? AND (archived IS NULL OR archived = 0) AND (event IS NULL OR event != 'leave')`,
         [`${todayKey} 00:00:00`, `${todayKey} 23:59:59`]
       ),
       pool.query("SELECT id FROM persons"),
@@ -6739,7 +7776,7 @@ function getResendFromEmailServer() {
   return raw || DEFAULT_RESEND_FROM_EMAIL;
 }
 
-function sendResendEmailServer({ to, subject, html, text, from }) {
+function sendResendEmailServer({ to, subject, html, text, from, attachments }) {
   const apiKey = String(process.env.RESEND_API_KEY || "").trim();
   if (!apiKey) {
     return Promise.resolve({
@@ -6751,13 +7788,17 @@ function sendResendEmailServer({ to, subject, html, text, from }) {
 
   const fromHeader = from || getResendFromEmailServer();
   const recipients = Array.isArray(to) ? to : [to];
-  const bodyStr = JSON.stringify({
+  const payloadObj = {
     from: fromHeader,
     to: recipients,
     subject,
     html,
     text,
-  });
+  };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    payloadObj.attachments = attachments;
+  }
+  const bodyStr = JSON.stringify(payloadObj);
 
   return new Promise((resolve) => {
     const req = https.request(
@@ -7109,7 +8150,7 @@ async function detectMissingPunchesForDateServer({ checkType, workDate, settings
 
   const nextDay = shiftYmdDaysServer(workDate, 1);
   const [attRows] = await pool.query(
-    `SELECT id, person_id, event, device_time, attendance_work_date, status, archived
+    `SELECT id, person_id, event, method, device_time, attendance_work_date, status, archived
      FROM attendance
      WHERE (archived = 0 OR archived IS NULL)
        AND (
@@ -7120,18 +8161,68 @@ async function detectMissingPunchesForDateServer({ checkType, workDate, settings
     [workDate, `${workDate} 03:00:00`, `${nextDay} 02:59:59`]
   );
 
+  // Suppress missing time-in / time-out notifications for employees with an active leave form on workDate:
+  // - full_day: suppresses BOTH missing_in and missing_out
+  // - half_day_am: suppresses missing_in ONLY (still checks missing_out if employee punches in for afternoon)
+  // - half_day_pm: suppresses missing_out ONLY (still checks missing_in for morning shift)
+  const leaveDurationByPerson = new Map();
+  try {
+    const [leaveRows] = await pool.query(
+      `SELECT person_id, duration_type
+       FROM leave_requests
+       WHERE (archived = 0 OR archived IS NULL)
+         AND LOWER(COALESCE(status, 'submitted')) IN ('submitted', 'approved')
+         AND start_date <= ? AND end_date >= ?`,
+      [workDate, workDate]
+    );
+    for (const lr of leaveRows || []) {
+      if (lr && lr.person_id != null && String(lr.person_id).trim() !== "") {
+        const pid = String(lr.person_id);
+        const dur = String(lr.duration_type || "full_day").trim().toLowerCase();
+        const prev = leaveDurationByPerson.get(pid);
+        if (!prev || dur === "full_day") {
+          leaveDurationByPerson.set(pid, VALID_LEAVE_DURATIONS.includes(dur) ? dur : "full_day");
+        }
+      }
+    }
+  } catch (leaveErr) {
+    if (leaveErr?.code !== "ER_NO_SUCH_TABLE") {
+      console.warn("[detectMissingPunchesForDateServer] leave_requests query warning:", leaveErr.message);
+    }
+  }
+
   const byPerson = new Map();
   for (const row of attRows || []) {
     const rowWorkDate = resolveAttendanceWorkDateServer(row);
     if (rowWorkDate !== workDate) continue;
     const pid = String(row.person_id);
+    const evLower = String(row.event || "").trim().toLowerCase();
+    const methodLower = String(row.method || "").trim().toLowerCase();
+    const statusLower = String(row.status || "").trim().toLowerCase();
+    if (evLower === "leave" || methodLower === "leave-form" || statusLower === "submitted a leave form.") {
+      // Only default to full_day suppression if no explicit leave_requests duration was found
+      if (!leaveDurationByPerson.has(pid)) {
+        leaveDurationByPerson.set(pid, "full_day");
+      }
+      continue;
+    }
     if (!byPerson.has(pid)) byPerson.set(pid, []);
     byPerson.get(pid).push(row);
   }
 
   const flagged = [];
+  let skippedOnLeaveCount = 0;
   for (const person of eligiblePersons) {
     const pid = String(person.id);
+    const leaveDur = leaveDurationByPerson.get(pid) || null;
+    const isSuppressedForCheck =
+      leaveDur === "full_day" ||
+      (leaveDur === "half_day_am" && checkType === "missing_in") ||
+      (leaveDur === "half_day_pm" && checkType === "missing_out");
+    if (isSuppressedForCheck) {
+      skippedOnLeaveCount++;
+      continue;
+    }
     const recs = byPerson.get(pid) || [];
 
     let hasTimeIn = false;
@@ -7142,6 +8233,7 @@ async function detectMissingPunchesForDateServer({ checkType, workDate, settings
       const clock = extractWallClockPartsServer(r.device_time);
       if (!clock) continue;
       const ev = String(r.event || "").toLowerCase();
+      const isExplicitIn = ev === "time-in";
       const isExplicitOut = ev === "time-out";
       const hhmm = `${String(clock.hour).padStart(2, "0")}:${String(clock.minute).padStart(2, "0")}`;
 
@@ -7154,6 +8246,10 @@ async function detectMissingPunchesForDateServer({ checkType, workDate, settings
         } else if (isExplicitOut) {
           hasTimeOut = true;
         }
+      } else if (leaveDur === "half_day_am" && isExplicitIn && !hasTimeIn) {
+        // Half-day AM leave: employee starts their shift in the afternoon
+        hasTimeIn = true;
+        earliestInDisplay = formatHhmmTo12hServer(hhmm);
       } else {
         hasTimeOut = true;
       }
@@ -7188,6 +8284,7 @@ async function detectMissingPunchesForDateServer({ checkType, workDate, settings
     workDate,
     skippedReason: null,
     flagged,
+    skippedOnLeaveCount,
     totalChecked: eligiblePersons.length,
   };
 }
@@ -7702,6 +8799,203 @@ app.get("/api/notifications/logs", requireAdmin, async (req, res) => {
   }
 });
 
+const VALID_NOTIFICATION_LOG_STATUSES = ["sent", "failed", "skipped"];
+const VALID_NOTIFICATION_LOG_TYPES = [
+  "missing_time_in",
+  "missing_time_out",
+  "admin_digest_in",
+  "admin_digest_out",
+  "leave_submitted",
+  "leave_approved",
+  "leave_rejected",
+  "test",
+];
+
+function parseStringListParamServer(raw) {
+  if (Array.isArray(raw)) {
+    return raw
+      .flatMap((v) => String(v || "").split(","))
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+  }
+  if (raw === undefined || raw === null || String(raw).trim() === "") return [];
+  return String(raw)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function buildNotificationLogDeleteFilterServer(req) {
+  const src = {
+    ...(req.body && typeof req.body === "object" ? req.body : {}),
+    ...(req.query && typeof req.query === "object" ? req.query : {}),
+  };
+
+  const rawStatuses = src.statuses !== undefined && src.statuses !== "" ? src.statuses : src.status;
+  const statuses = Array.from(new Set(parseStringListParamServer(rawStatuses)));
+  const invalidStatuses = statuses.filter((s) => !VALID_NOTIFICATION_LOG_STATUSES.includes(s));
+  if (invalidStatuses.length > 0) {
+    return {
+      error: `Invalid status filter: ${invalidStatuses.join(", ")}. Allowed values: sent, failed, skipped.`,
+    };
+  }
+
+  const rawTypes = src.types !== undefined && src.types !== "" ? src.types : src.type;
+  const types = Array.from(new Set(parseStringListParamServer(rawTypes)));
+  const invalidTypes = types.filter((t) => !VALID_NOTIFICATION_LOG_TYPES.includes(t));
+  if (invalidTypes.length > 0) {
+    return {
+      error: `Invalid notification type filter: ${invalidTypes.join(", ")}.`,
+    };
+  }
+
+  const rawOlderThan = src.olderThanDays;
+  let olderThanDays = null;
+  if (rawOlderThan !== undefined && rawOlderThan !== null && String(rawOlderThan).trim() !== "") {
+    const parsedDays = Number.parseInt(rawOlderThan, 10);
+    if (!Number.isInteger(parsedDays) || parsedDays <= 0 || parsedDays > 3650) {
+      return { error: "olderThanDays must be a positive integer between 1 and 3650." };
+    }
+    olderThanDays = parsedDays;
+  }
+
+  const dateFrom = src.dateFrom ? String(src.dateFrom).trim() : "";
+  const dateTo = src.dateTo ? String(src.dateTo).trim() : "";
+  if (dateFrom && !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) {
+    return { error: "dateFrom must use YYYY-MM-DD format." };
+  }
+  if (dateTo && !/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+    return { error: "dateTo must use YYYY-MM-DD format." };
+  }
+  if (dateFrom && dateTo && dateTo < dateFrom) {
+    return { error: "End date must be on or after start date." };
+  }
+
+  const clauses = [];
+  const params = [];
+
+  if (statuses.length > 0 && statuses.length < VALID_NOTIFICATION_LOG_STATUSES.length) {
+    clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+    params.push(...statuses);
+  }
+  if (types.length > 0 && types.length < VALID_NOTIFICATION_LOG_TYPES.length) {
+    clauses.push(`notification_type IN (${types.map(() => "?").join(", ")})`);
+    params.push(...types);
+  }
+  if (olderThanDays !== null) {
+    clauses.push("sent_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
+    params.push(olderThanDays);
+  }
+  if (dateFrom) {
+    clauses.push("work_date >= ?");
+    params.push(dateFrom);
+  }
+  if (dateTo) {
+    clauses.push("work_date <= ?");
+    params.push(dateTo);
+  }
+
+  return {
+    whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
+    params,
+    filters: {
+      statuses,
+      types,
+      olderThanDays,
+      dateFrom: dateFrom || null,
+      dateTo: dateTo || null,
+    },
+  };
+}
+
+// GET /api/notifications/logs/delete-preview — Count matching logs before bulk delete
+app.get("/api/notifications/logs/delete-preview", requireAdmin, async (req, res) => {
+  try {
+    await ensureEmailNotificationTables();
+    const built = buildNotificationLogDeleteFilterServer(req);
+    if (built.error) {
+      return res.status(400).json({ error: { message: built.error } });
+    }
+
+    const [rows] = await pool.query(
+      `SELECT status, COUNT(*) AS cnt FROM email_notification_logs ${built.whereSql} GROUP BY status`,
+      built.params
+    );
+
+    const breakdown = { sent: 0, failed: 0, skipped: 0 };
+    let total = 0;
+    for (const row of rows || []) {
+      const st = String(row.status || "").toLowerCase();
+      const cnt = Number(row.cnt || 0);
+      total += cnt;
+      if (Object.prototype.hasOwnProperty.call(breakdown, st)) {
+        breakdown[st] += cnt;
+      }
+    }
+
+    return res.json({
+      total,
+      breakdown,
+      filters: built.filters,
+    });
+  } catch (err) {
+    console.error("[GET /api/notifications/logs/delete-preview] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to preview matching notification logs." } });
+  }
+});
+
+// DELETE /api/notifications/logs/:id — Delete a single notification delivery history entry
+app.delete("/api/notifications/logs/:id", requireAdmin, async (req, res) => {
+  try {
+    await ensureEmailNotificationTables();
+    const logId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(logId) || logId <= 0 || String(logId) !== String(req.params.id).trim()) {
+      return res.status(400).json({ error: { message: "Invalid notification log ID." } });
+    }
+
+    const [result] = await pool.query("DELETE FROM email_notification_logs WHERE id = ?", [logId]);
+    const deletedCount = Number(result?.affectedRows || 0);
+    if (deletedCount === 0) {
+      return res.status(404).json({ error: { message: "Notification log entry not found." } });
+    }
+
+    return res.json({
+      success: true,
+      deletedId: logId,
+      deletedCount,
+    });
+  } catch (err) {
+    console.error("[DELETE /api/notifications/logs/:id] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to delete notification log." } });
+  }
+});
+
+// DELETE /api/notifications/logs — Clear all or customized filtered notification delivery history entries
+app.delete("/api/notifications/logs", requireAdmin, async (req, res) => {
+  try {
+    await ensureEmailNotificationTables();
+    const built = buildNotificationLogDeleteFilterServer(req);
+    if (built.error) {
+      return res.status(400).json({ error: { message: built.error } });
+    }
+
+    const [result] = await pool.query(
+      `DELETE FROM email_notification_logs ${built.whereSql}`,
+      built.params
+    );
+
+    return res.json({
+      success: true,
+      deletedCount: Number(result?.affectedRows || 0),
+      status: built.filters.statuses.length === 1 ? built.filters.statuses[0] : null,
+      filters: built.filters,
+    });
+  } catch (err) {
+    console.error("[DELETE /api/notifications/logs] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to clear notification logs." } });
+  }
+});
+
 // POST /api/notifications/test — Send a live Resend test email to verify Gmail delivery
 app.post("/api/notifications/test", requireAdmin, async (req, res) => {
   try {
@@ -7805,6 +9099,1541 @@ app.post("/api/notifications/missing-punch/run", requireAdminOrServiceToken, asy
   }
 });
 
+// ==========================================
+// EMPLOYEE ABSENCE / LEAVE REQUEST API ROUTES
+// ==========================================
+const LEAVE_ATTENDANCE_STATUS_LABEL = "submitted a leave form.";
+const OFFICIAL_LEAVE_TYPES = [
+  "Sick",
+  "Vacation",
+  "Bereavement",
+  "Time Off Without Pay",
+  "Military",
+  "Jury Duty",
+  "Maternity/Paternity",
+  "Other",
+];
+const VALID_LEAVE_DURATIONS = ["full_day", "half_day_am", "half_day_pm"];
+const MAX_LEAVE_RANGE_DAYS = 60;
+const MAX_SIGNATURE_DATA_URL_LENGTH = 2 * 1024 * 1024; // 2 MB cap for base64 signature images
+const MAX_LEAVE_ATTACHMENT_DATA_URL_LENGTH = 3 * 1024 * 1024; // ~2.2 MB binary cap for medical certificates / PDFs
+
+function sanitizeSignatureDataUrlServer(raw) {
+  if (raw === undefined) return { provided: false, value: undefined };
+  if (raw === null || String(raw).trim() === "") return { provided: true, value: null };
+  const str = String(raw).trim();
+  if (str.length > MAX_SIGNATURE_DATA_URL_LENGTH) {
+    return { provided: true, error: "Signature image is too large (max 2 MB)." };
+  }
+  if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(str)) {
+    return { provided: true, error: "Signature must be a valid PNG, JPG, or WEBP image." };
+  }
+  return { provided: true, value: str };
+}
+
+function sanitizeLeaveAttachmentServer({ attachment_data, attachment_name } = {}) {
+  if (attachment_data === undefined || attachment_data === null || String(attachment_data).trim() === "") {
+    return { provided: false, data: null, name: null, mime: null };
+  }
+  const str = String(attachment_data).trim();
+  if (str.length > MAX_LEAVE_ATTACHMENT_DATA_URL_LENGTH) {
+    return {
+      provided: true,
+      error: "Supporting document is too large (max 2 MB). Please upload a smaller PDF or image.",
+    };
+  }
+  const match = str.match(/^data:(image\/(?:png|jpeg|jpg|webp)|application\/pdf);base64,[A-Za-z0-9+/=]+$/i);
+  if (!match) {
+    return {
+      provided: true,
+      error: "Supporting document must be a valid PNG, JPG, WEBP image, or PDF file.",
+    };
+  }
+  const rawMime = match[1].toLowerCase();
+  const mime = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  const fallbackExt =
+    mime === "application/pdf"
+      ? "pdf"
+      : mime === "image/png"
+      ? "png"
+      : mime === "image/webp"
+      ? "webp"
+      : "jpg";
+  const cleanedName = String(attachment_name || "")
+    .replace(/^.*[\\/]/, "")
+    .replace(/[^\w.\- ()]/g, "_")
+    .trim()
+    .slice(0, 180);
+  return {
+    provided: true,
+    data: str,
+    name: cleanedName || `supporting-document.${fallbackExt}`,
+    mime,
+  };
+}
+
+function formatDurationLabelServer(durationType) {
+  if (durationType === "half_day_am") return "Half Day (AM)";
+  if (durationType === "half_day_pm") return "Half Day (PM)";
+  return "Full Day";
+}
+
+function enumerateLeaveDatesServer(startDate, endDate) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(startDate || "")) || !/^\d{4}-\d{2}-\d{2}$/.test(String(endDate || ""))) {
+    return null;
+  }
+  if (startDate > endDate) return null;
+  const dates = [];
+  let cursor = startDate;
+  while (cursor <= endDate) {
+    dates.push(cursor);
+    if (dates.length > MAX_LEAVE_RANGE_DAYS) {
+      return null;
+    }
+    cursor = shiftYmdDaysServer(cursor, 1);
+  }
+  return dates;
+}
+
+function isWeekendYmdServer(ymd) {
+  const parts = String(ymd || "").split("-").map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return false;
+  const dow = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+  return dow === 0 || dow === 6;
+}
+
+async function fetchHolidaysForLeaveRangeServer(startDate, endDate, department = null) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(startDate || "")) || !/^\d{4}-\d{2}-\d{2}$/.test(String(endDate || ""))) {
+    return [];
+  }
+  try {
+    const [rows] = await pool.query(
+      "SELECT date, type, department, description FROM holidays WHERE date >= ? AND date <= ? ORDER BY date ASC",
+      [startDate, endDate]
+    );
+    const deptNorm = String(department || "").trim().toLowerCase();
+    return (rows || [])
+      .map((h) => {
+        const dStr =
+          h.date instanceof Date
+            ? `${h.date.getFullYear()}-${String(h.date.getMonth() + 1).padStart(2, "0")}-${String(h.date.getDate()).padStart(2, "0")}`
+            : String(h.date || "").slice(0, 10);
+        return {
+          date: dStr,
+          type: h.type || "regular",
+          department: h.department ? String(h.department).trim() : "",
+          description: h.description || "Holiday",
+        };
+      })
+      .filter((h) => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(h.date)) return false;
+        const hDept = h.department.toLowerCase();
+        return !hDept || (deptNorm && hDept === deptNorm);
+      });
+  } catch (err) {
+    if (err?.code !== "ER_NO_SUCH_TABLE") {
+      console.warn("[fetchHolidaysForLeaveRangeServer] warning:", err.message);
+    }
+    return [];
+  }
+}
+
+function enumerateWorkingLeaveDatesServer(startDate, endDate, { holidays = [] } = {}) {
+  const allDates = enumerateLeaveDatesServer(startDate, endDate);
+  if (!allDates || allDates.length === 0) return null;
+
+  // Single-day requests always keep that date (e.g., on-call/weekend shift)
+  if (allDates.length === 1) {
+    return {
+      allDates,
+      workingDates: allDates,
+      skippedWeekends: [],
+      skippedHolidays: [],
+    };
+  }
+
+  const holidayByDate = new Map();
+  for (const h of holidays || []) {
+    const dStr = String(h?.date || "").slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dStr)) {
+      holidayByDate.set(dStr, h.description || "Holiday");
+    }
+  }
+
+  const workingDates = [];
+  const skippedWeekends = [];
+  const skippedHolidays = [];
+
+  for (const d of allDates) {
+    if (isWeekendYmdServer(d)) {
+      skippedWeekends.push(d);
+    } else if (holidayByDate.has(d)) {
+      skippedHolidays.push({ date: d, description: holidayByDate.get(d) });
+    } else {
+      workingDates.push(d);
+    }
+  }
+
+  return {
+    allDates,
+    workingDates,
+    skippedWeekends,
+    skippedHolidays,
+  };
+}
+
+function buildLeaveAttendanceNoteServer({ leaveType, otherLeaveType, durationType, reason, managerName }) {
+  const typeLabel =
+    leaveType === "Other" && otherLeaveType
+      ? `Other (${otherLeaveType})`
+      : leaveType;
+  const durLabel = formatDurationLabelServer(durationType);
+  const parts = [`${typeLabel} — ${durLabel}`];
+  if (managerName) parts.push(`Manager: ${managerName}`);
+  if (reason) parts.push(`Reason: ${String(reason).trim().slice(0, 300)}`);
+  return parts.join(" | ");
+}
+
+function normalizeLeaveRowServer(row) {
+  if (!row) return null;
+  const toYmd = (v) => {
+    if (!v) return "";
+    if (v instanceof Date) {
+      return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, "0")}-${String(v.getDate()).padStart(2, "0")}`;
+    }
+    return String(v).slice(0, 10);
+  };
+  return {
+    ...row,
+    id: Number(row.id),
+    person_id: String(row.person_id || ""),
+    start_date: toYmd(row.start_date),
+    end_date: toYmd(row.end_date),
+    total_days: Number(row.total_days || 1),
+    archived: Number(row.archived || 0),
+    has_employee_signature: Boolean(
+      Number(row.has_employee_signature || 0) === 1 ||
+        (row.employee_signature && String(row.employee_signature).trim() !== "")
+    ),
+    has_manager_signature: Boolean(
+      Number(row.has_manager_signature || 0) === 1 ||
+        (row.manager_signature && String(row.manager_signature).trim() !== "")
+    ),
+    has_attachment: Boolean(
+      Number(row.has_attachment || 0) === 1 ||
+        (row.attachment_data && String(row.attachment_data).trim() !== "")
+    ),
+    attachment_name: row.attachment_name || null,
+    attachment_mime: row.attachment_mime || null,
+  };
+}
+
+async function withDbTransactionServer(fn) {
+  if (typeof pool?.getConnection !== "function") {
+    return fn(pool);
+  }
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const result = await fn(conn);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch (_) {}
+    throw err;
+  } finally {
+    try {
+      conn.release();
+    } catch (_) {}
+  }
+}
+
+async function syncLeaveAttendanceRowsServer(leaveRequest, { active, workingDates = null, dbConn = pool }) {
+  const leaveId = Number(leaveRequest?.id);
+  if (!leaveId) return [];
+  const executor = dbConn || pool;
+
+  if (!active) {
+    await executor.query(
+      "UPDATE attendance SET archived = 1 WHERE leave_request_id = ?",
+      [leaveId]
+    );
+    return [];
+  }
+
+  let dates = Array.isArray(workingDates) ? workingDates : null;
+  if (!dates) {
+    const holidays =
+      leaveRequest.start_date !== leaveRequest.end_date
+        ? await fetchHolidaysForLeaveRangeServer(
+            leaveRequest.start_date,
+            leaveRequest.end_date,
+            leaveRequest.department
+          )
+        : [];
+    const breakdown = enumerateWorkingLeaveDatesServer(
+      leaveRequest.start_date,
+      leaveRequest.end_date,
+      { holidays }
+    );
+    dates = breakdown?.workingDates || [];
+  }
+  if (dates.length === 0) return [];
+
+  const noteText = buildLeaveAttendanceNoteServer({
+    leaveType: leaveRequest.leave_type,
+    otherLeaveType: leaveRequest.other_leave_type,
+    durationType: leaveRequest.duration_type,
+    reason: leaveRequest.reason,
+    managerName: leaveRequest.manager_name,
+  });
+
+  await executor.query(
+    `UPDATE attendance
+     SET archived = 0,
+         event = 'leave',
+         method = 'leave-form',
+         attendance_slot = 'leave',
+         status = ?,
+         notes = ?
+     WHERE leave_request_id = ?`,
+    [LEAVE_ATTENDANCE_STATUS_LABEL, noteText, leaveId]
+  );
+
+  const [existingRows] = await executor.query(
+    "SELECT attendance_work_date, device_time FROM attendance WHERE leave_request_id = ?",
+    [leaveId]
+  );
+  const existingDates = new Set(
+    (existingRows || [])
+      .map((r) => {
+        if (r.attendance_work_date) {
+          if (r.attendance_work_date instanceof Date) {
+            return `${r.attendance_work_date.getFullYear()}-${String(r.attendance_work_date.getMonth() + 1).padStart(2, "0")}-${String(r.attendance_work_date.getDate()).padStart(2, "0")}`;
+          }
+          return String(r.attendance_work_date).slice(0, 10);
+        }
+        return String(r.device_time || "").slice(0, 10);
+      })
+      .filter(Boolean)
+  );
+
+  const nowManila = getManilaNowParts(new Date());
+  const todayManila = nowManila.dateYmd;
+  const nowSec = String(new Date().getSeconds()).padStart(2, "0");
+  const nowTimeHms = `${nowManila.timeHm}:${nowSec}`;
+
+  for (const d of dates) {
+    if (existingDates.has(d)) continue;
+    const deviceTime = d === todayManila ? `${d} ${nowTimeHms}` : `${d} 08:00:00`;
+    await executor.query(
+      `INSERT INTO attendance
+        (person_id, name, department, event, point, method, device_time, attendance_work_date, attendance_slot, status, archived, photo, notes, leave_request_id)
+       VALUES (?, ?, ?, 'leave', NULL, 'leave-form', ?, ?, 'leave', ?, 0, NULL, ?, ?)`,
+      [
+        String(leaveRequest.person_id),
+        leaveRequest.employee_name || null,
+        leaveRequest.department || null,
+        deviceTime,
+        d,
+        LEAVE_ATTENDANCE_STATUS_LABEL,
+        noteText,
+        leaveId,
+      ]
+    );
+  }
+
+  return dates;
+}
+
+function extractFaceTokenFromRequest(req) {
+  return String(
+    req.headers["x-face-token"] ||
+      req.body?.verification_token ||
+      req.body?.face_token ||
+      req.query?.face_token ||
+      ""
+  ).trim();
+}
+
+// POST /api/leave-requests/submit — Employee submits an Absence / Leave Request after Face Verification
+app.post("/api/leave-requests/submit", async (req, res) => {
+  try {
+    const faceToken = extractFaceTokenFromRequest(req);
+    if (!faceToken) {
+      return res.status(401).json({
+        error: { message: "Face verification is required before submitting a leave form.", code: "FACE_TOKEN_REQUIRED" },
+      });
+    }
+    const verified = verifyFaceToken(faceToken);
+    if (!verified.valid || !verified.payload?.pid) {
+      return res.status(401).json({
+        error: { message: `Face verification expired or invalid (${verified.error || "invalid"}). Please verify your face again.`, code: "FACE_TOKEN_INVALID" },
+      });
+    }
+
+    const personId = String(verified.payload.pid).trim();
+    const [personRows] = await pool.query(
+      "SELECT id, name, department, phone_number, email, archived FROM persons WHERE id = ? LIMIT 1",
+      [personId]
+    );
+    const person = personRows?.[0];
+    if (!person || Number(person.archived || 0) === 1) {
+      return res.status(404).json({
+        error: { message: "Employee record not found or archived." },
+      });
+    }
+
+    const leaveTypeRaw = String(req.body?.leave_type || "").trim();
+    const matchedLeaveType = OFFICIAL_LEAVE_TYPES.find(
+      (t) => t.toLowerCase() === leaveTypeRaw.toLowerCase()
+    );
+    if (!matchedLeaveType) {
+      return res.status(400).json({
+        error: { message: `Please select a valid Type of Absence (${OFFICIAL_LEAVE_TYPES.join(", ")}).` },
+      });
+    }
+
+    const otherLeaveType =
+      matchedLeaveType === "Other"
+        ? String(req.body?.other_leave_type || "").trim().slice(0, 120)
+        : null;
+    if (matchedLeaveType === "Other" && !otherLeaveType) {
+      return res.status(400).json({
+        error: { message: "Please specify the absence type when selecting Other." },
+      });
+    }
+
+    const startDate = String(req.body?.start_date || "").trim();
+    const endDate = String(req.body?.end_date || startDate).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      return res.status(400).json({
+        error: { message: "Valid From and To dates (YYYY-MM-DD) are required." },
+      });
+    }
+    if (endDate < startDate) {
+      return res.status(400).json({
+        error: { message: "End date (To) must be on or after Start date (From)." },
+      });
+    }
+
+    const rangeHolidays =
+      startDate !== endDate
+        ? await fetchHolidaysForLeaveRangeServer(startDate, endDate, person.department)
+        : [];
+    const dateBreakdown = enumerateWorkingLeaveDatesServer(startDate, endDate, {
+      holidays: rangeHolidays,
+    });
+    if (!dateBreakdown) {
+      return res.status(400).json({
+        error: { message: `Leave date range cannot exceed ${MAX_LEAVE_RANGE_DAYS} days.` },
+      });
+    }
+    const dates = dateBreakdown.workingDates;
+    if (!dates || dates.length === 0) {
+      return res.status(400).json({
+        error: {
+          message:
+            "The selected date range contains only weekends or holidays (0 working days). Please select valid working date(s).",
+        },
+      });
+    }
+
+    let durationType = String(req.body?.duration_type || "full_day").trim().toLowerCase();
+    if (!VALID_LEAVE_DURATIONS.includes(durationType)) {
+      durationType = "full_day";
+    }
+    if (startDate !== endDate && durationType !== "full_day") {
+      durationType = "full_day";
+    }
+    const totalDays = durationType === "full_day" ? dates.length : 0.5;
+
+    const reason = String(req.body?.reason || "").trim();
+    if (!reason) {
+      return res.status(400).json({
+        error: { message: "Reason for absence is required." },
+      });
+    }
+    if (reason.length > 1000) {
+      return res.status(400).json({
+        error: { message: "Reason for absence must be 1,000 characters or fewer." },
+      });
+    }
+
+    const managerName = String(req.body?.manager_name || "").trim().slice(0, 255) || null;
+    const contactNumber =
+      String(req.body?.contact_number || person.phone_number || "").trim().slice(0, 64) || null;
+    const empSigCheck = sanitizeSignatureDataUrlServer(req.body?.employee_signature);
+    if (empSigCheck.error) {
+      return res.status(400).json({ error: { message: empSigCheck.error } });
+    }
+    const employeeSignature = empSigCheck.provided ? empSigCheck.value : null;
+
+    const attachmentCheck = sanitizeLeaveAttachmentServer({
+      attachment_data: req.body?.attachment_data,
+      attachment_name: req.body?.attachment_name,
+    });
+    if (attachmentCheck.error) {
+      return res.status(400).json({ error: { message: attachmentCheck.error } });
+    }
+
+    const nowManila = getManilaNowParts(new Date());
+    const submittedAt = `${nowManila.dateYmd} ${nowManila.timeHm}:${String(new Date().getSeconds()).padStart(2, "0")}`;
+
+    const txResult = await withDbTransactionServer(async (conn) => {
+      // Prevent overlapping active (submitted / approved) leave forms for the same employee
+      const [overlaps] = await conn.query(
+        `SELECT id, start_date, end_date, status
+         FROM leave_requests
+         WHERE person_id = ?
+           AND (archived = 0 OR archived IS NULL)
+           AND LOWER(COALESCE(status, 'submitted')) IN ('submitted', 'approved')
+           AND start_date <= ? AND end_date >= ?
+         LIMIT 1`,
+        [personId, endDate, startDate]
+      );
+      if (overlaps && overlaps.length > 0) {
+        return { overlap: normalizeLeaveRowServer(overlaps[0]) };
+      }
+
+      const [insertResult] = await conn.query(
+        `INSERT INTO leave_requests
+          (person_id, employee_name, department, manager_name, leave_type, other_leave_type, start_date, end_date, duration_type, total_days, reason, contact_number, employee_signature, attachment_data, attachment_name, attachment_mime, status, submitted_at, archived)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, 0)`,
+        [
+          personId,
+          person.name || verified.payload.name || `Employee ${personId}`,
+          person.department || verified.payload.department || null,
+          managerName,
+          matchedLeaveType,
+          otherLeaveType,
+          startDate,
+          endDate,
+          durationType,
+          totalDays,
+          reason,
+          contactNumber,
+          employeeSignature,
+          attachmentCheck.data,
+          attachmentCheck.name,
+          attachmentCheck.mime,
+          submittedAt,
+        ]
+      );
+
+      const leaveId = Number(insertResult?.insertId || 0);
+      const savedLeave = normalizeLeaveRowServer({
+        id: leaveId,
+        person_id: personId,
+        employee_name: person.name || verified.payload.name || `Employee ${personId}`,
+        department: person.department || verified.payload.department || null,
+        manager_name: managerName,
+        leave_type: matchedLeaveType,
+        other_leave_type: otherLeaveType,
+        start_date: startDate,
+        end_date: endDate,
+        duration_type: durationType,
+        total_days: totalDays,
+        reason,
+        contact_number: contactNumber,
+        employee_signature: employeeSignature,
+        attachment_data: attachmentCheck.data,
+        attachment_name: attachmentCheck.name,
+        attachment_mime: attachmentCheck.mime,
+        has_attachment: Boolean(attachmentCheck.data),
+        status: "submitted",
+        admin_remarks: null,
+        manager_signature: null,
+        reviewed_by: null,
+        reviewed_at: null,
+        submitted_at: submittedAt,
+        archived: 0,
+      });
+
+      const loggedDates = await syncLeaveAttendanceRowsServer(savedLeave, {
+        active: true,
+        workingDates: dates,
+        dbConn: conn,
+      });
+
+      return { leaveRequest: savedLeave, attendanceDatesLogged: loggedDates };
+    });
+
+    if (txResult.overlap) {
+      return res.status(409).json({
+        error: {
+          message: `You already have an active leave request (${txResult.overlap.start_date} to ${txResult.overlap.end_date}) overlapping these dates.`,
+          code: "LEAVE_OVERLAP",
+        },
+      });
+    }
+
+    const { leaveRequest, attendanceDatesLogged } = txResult;
+
+    // Notify company Admin / HR Gmail(s) via Resend (non-blocking; includes uploaded supporting document if present)
+    let adminEmailNotification = {
+      status: "skipped",
+      recipients: [],
+      sent: 0,
+      failed: 0,
+    };
+    if (req.body?.send_admin_email !== false) {
+      try {
+        adminEmailNotification = await sendLeaveSubmittedAdminEmailServer({
+          leaveRequest,
+          person,
+          triggerSource: "leave_submit",
+        });
+      } catch (emailErr) {
+        console.warn("[POST /api/leave-requests/submit] Admin email notification warning:", emailErr.message);
+      }
+    }
+
+    return res.status(201).json({
+      success: true,
+      leaveRequest,
+      attendanceDatesLogged,
+      skippedWeekends: dateBreakdown.skippedWeekends,
+      skippedHolidays: dateBreakdown.skippedHolidays,
+      attendanceStatusLabel: LEAVE_ATTENDANCE_STATUS_LABEL,
+      adminEmailNotification,
+    });
+  } catch (err) {
+    console.error("[POST /api/leave-requests/submit] Error:", err.message);
+    return res.status(500).json({
+      error: { message: err.message || "Failed to submit leave request." },
+    });
+  }
+});
+
+// GET /api/leave-requests/holidays — Face-verified employee fetches holidays in a date range for working-day preview
+app.get("/api/leave-requests/holidays", async (req, res) => {
+  try {
+    const faceToken = extractFaceTokenFromRequest(req);
+    if (!faceToken) {
+      return res.status(401).json({
+        error: { message: "Face verification token is required.", code: "FACE_TOKEN_REQUIRED" },
+      });
+    }
+    const verified = verifyFaceToken(faceToken);
+    if (!verified.valid || !verified.payload?.pid) {
+      return res.status(401).json({
+        error: { message: "Face verification expired or invalid.", code: "FACE_TOKEN_INVALID" },
+      });
+    }
+    const startDate = String(req.query.startDate || "").trim();
+    const endDate = String(req.query.endDate || startDate).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate) {
+      return res.status(400).json({ error: { message: "Valid startDate and endDate (YYYY-MM-DD) are required." } });
+    }
+    const holidays = await fetchHolidaysForLeaveRangeServer(
+      startDate,
+      endDate,
+      verified.payload.department || null
+    );
+    return res.json({ success: true, holidays });
+  } catch (err) {
+    console.error("[GET /api/leave-requests/holidays] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load holidays." } });
+  }
+});
+
+// GET /api/leave-requests/pending-count — Lightweight count of submitted leave requests for AdminSidebar badge
+app.get("/api/leave-requests/pending-count", requireAdmin, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT COUNT(*) AS pending
+       FROM leave_requests
+       WHERE (archived IS NULL OR archived = 0)
+         AND LOWER(COALESCE(status, 'submitted')) = 'submitted'`
+    );
+    return res.json({ pending: Number(rows?.[0]?.pending || 0) });
+  } catch (err) {
+    if (err?.code === "ER_NO_SUCH_TABLE") {
+      return res.json({ pending: 0 });
+    }
+    console.error("[GET /api/leave-requests/pending-count] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load pending leave count." } });
+  }
+});
+
+// GET /api/leave-requests/my-recent — Verified employee views their recent leave requests
+app.get("/api/leave-requests/my-recent", async (req, res) => {
+  try {
+    const faceToken = extractFaceTokenFromRequest(req);
+    if (!faceToken) {
+      return res.status(401).json({
+        error: { message: "Face verification token is required.", code: "FACE_TOKEN_REQUIRED" },
+      });
+    }
+    const verified = verifyFaceToken(faceToken);
+    if (!verified.valid || !verified.payload?.pid) {
+      return res.status(401).json({
+        error: { message: "Face verification expired or invalid.", code: "FACE_TOKEN_INVALID" },
+      });
+    }
+    const personId = String(verified.payload.pid).trim();
+    const [rows] = await pool.query(
+      `SELECT id, person_id, employee_name, department, manager_name, leave_type, other_leave_type,
+              start_date, end_date, duration_type, total_days, reason, contact_number,
+              employee_signature, attachment_name, attachment_mime,
+              (attachment_data IS NOT NULL AND attachment_data != '') AS has_attachment,
+              status, admin_remarks, manager_signature, reviewed_by, reviewed_at, submitted_at, archived
+       FROM leave_requests
+       WHERE person_id = ? AND (archived = 0 OR archived IS NULL)
+       ORDER BY submitted_at DESC, id DESC
+       LIMIT 10`,
+      [personId]
+    );
+
+    // Lightweight manager/supervisor autocomplete suggestions (admins, managers & prior supervisor names)
+    let managers = [];
+    try {
+      const [[mgrPersonRows], [priorMgrRows]] = await Promise.all([
+        pool.query(
+          `SELECT DISTINCT name
+           FROM persons
+           WHERE (archived = 0 OR archived IS NULL)
+             AND name IS NOT NULL AND name != ''
+             AND (
+               LOWER(COALESCE(role, '')) IN ('admin', 'manager', 'secretary')
+               OR LOWER(COALESCE(department, '')) LIKE '%manager%'
+               OR LOWER(COALESCE(department, '')) LIKE '%admin%'
+             )
+           ORDER BY name ASC
+           LIMIT 30`
+        ),
+        pool.query(
+          `SELECT DISTINCT manager_name
+           FROM leave_requests
+           WHERE manager_name IS NOT NULL AND manager_name != ''
+           ORDER BY manager_name ASC
+           LIMIT 30`
+        ),
+      ]);
+      const mgrSet = new Set();
+      for (const r of rows || []) {
+        if (r?.manager_name && String(r.manager_name).trim()) mgrSet.add(String(r.manager_name).trim());
+      }
+      for (const r of mgrPersonRows || []) {
+        if (r?.name && String(r.name).trim()) mgrSet.add(String(r.name).trim());
+      }
+      for (const r of priorMgrRows || []) {
+        if (r?.manager_name && String(r.manager_name).trim()) mgrSet.add(String(r.manager_name).trim());
+      }
+      managers = Array.from(mgrSet);
+    } catch (_) {
+      managers = [];
+    }
+
+    return res.json({
+      success: true,
+      data: (rows || []).map(normalizeLeaveRowServer),
+      managers,
+    });
+  } catch (err) {
+    console.error("[GET /api/leave-requests/my-recent] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load recent leave requests." } });
+  }
+});
+
+// PATCH /api/leave-requests/:id/withdraw — Verified employee withdraws their own pending (submitted) leave request
+app.patch("/api/leave-requests/:id/withdraw", async (req, res) => {
+  try {
+    const faceToken = extractFaceTokenFromRequest(req);
+    if (!faceToken) {
+      return res.status(401).json({
+        error: { message: "Face verification token is required.", code: "FACE_TOKEN_REQUIRED" },
+      });
+    }
+    const verified = verifyFaceToken(faceToken);
+    if (!verified.valid || !verified.payload?.pid) {
+      return res.status(401).json({
+        error: { message: "Face verification expired or invalid. Please re-verify your face.", code: "FACE_TOKEN_INVALID" },
+      });
+    }
+
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ error: { message: "Invalid leave request ID." } });
+    }
+
+    const [existingRows] = await pool.query("SELECT * FROM leave_requests WHERE id = ? LIMIT 1", [id]);
+    if (!existingRows || existingRows.length === 0) {
+      return res.status(404).json({ error: { message: "Leave request not found." } });
+    }
+
+    const existing = normalizeLeaveRowServer(existingRows[0]);
+    if (String(existing.person_id) !== String(verified.payload.pid).trim()) {
+      return res.status(403).json({
+        error: { message: "You can only withdraw your own leave requests." },
+      });
+    }
+
+    const currentStatus = String(existing.status || "submitted").toLowerCase();
+    if (Number(existing.archived || 0) === 1 || currentStatus !== "submitted") {
+      return res.status(409).json({
+        error: {
+          message: `Only pending (submitted) leave requests can be withdrawn (current status: ${currentStatus}).`,
+          code: "LEAVE_NOT_WITHDRAWABLE",
+        },
+      });
+    }
+
+    const updated = { ...existing, status: "withdrawn" };
+    await withDbTransactionServer(async (conn) => {
+      await conn.query("UPDATE leave_requests SET status = 'withdrawn' WHERE id = ?", [id]);
+      await syncLeaveAttendanceRowsServer(updated, { active: false, dbConn: conn });
+    });
+
+    return res.json({ success: true, data: updated });
+  } catch (err) {
+    console.error("[PATCH /api/leave-requests/:id/withdraw] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to withdraw leave request." } });
+  }
+});
+
+// GET /api/leave-requests — Admin paginated list of submitted leave forms
+app.get("/api/leave-requests", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 10));
+    const search = String(req.query.search || "").trim();
+    const status = String(req.query.status || "").trim().toLowerCase();
+    const leaveType = String(req.query.leaveType || "").trim();
+    const department = String(req.query.department || "").trim();
+    const dateFilter = String(req.query.date || "").trim();
+    const archivedFlag = String(req.query.archived || "0").toLowerCase();
+    const showArchived = archivedFlag === "1" || archivedFlag === "true";
+    const sortOrder = String(req.query.sortOrder || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+
+    const clauses = [
+      showArchived ? "lr.archived = 1" : "(lr.archived IS NULL OR lr.archived = 0)",
+    ];
+    const params = [];
+
+    if (search) {
+      const likeVal = `%${search}%`;
+      clauses.push(
+        "(LOWER(COALESCE(lr.employee_name, '')) LIKE LOWER(?) OR LOWER(CAST(lr.person_id AS CHAR)) LIKE LOWER(?) OR LOWER(COALESCE(lr.manager_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(lr.reason, '')) LIKE LOWER(?))"
+      );
+      params.push(likeVal, likeVal, likeVal, likeVal);
+    }
+    if (["submitted", "approved", "rejected", "withdrawn"].includes(status)) {
+      clauses.push("LOWER(COALESCE(lr.status, 'submitted')) = ?");
+      params.push(status);
+    }
+    if (leaveType) {
+      clauses.push("LOWER(COALESCE(lr.leave_type, '')) = LOWER(?)");
+      params.push(leaveType);
+    }
+    if (department) {
+      clauses.push("COALESCE(NULLIF(p.department, ''), lr.department) = ?");
+      params.push(department);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+      clauses.push("lr.start_date <= ? AND lr.end_date >= ?");
+      params.push(dateFilter, dateFilter);
+    }
+
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+
+    const [[countRows], [summaryRows]] = await Promise.all([
+      pool.query(
+        `SELECT COUNT(*) AS total
+         FROM leave_requests lr
+         LEFT JOIN persons p ON p.id = lr.person_id
+         ${whereSql}`,
+        params
+      ),
+      pool.query(
+        `SELECT LOWER(COALESCE(status, 'submitted')) AS status, COUNT(*) AS cnt
+         FROM leave_requests
+         WHERE (archived IS NULL OR archived = 0)
+         GROUP BY LOWER(COALESCE(status, 'submitted'))`
+      ),
+    ]);
+
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const offset = (safePage - 1) * pageSize;
+
+    const [rows] = await pool.query(
+      `SELECT lr.id, lr.person_id, lr.manager_name, lr.leave_type, lr.other_leave_type,
+              lr.start_date, lr.end_date, lr.duration_type, lr.total_days, lr.reason,
+              lr.contact_number, lr.attachment_name, lr.attachment_mime,
+              (lr.employee_signature IS NOT NULL AND lr.employee_signature != '') AS has_employee_signature,
+              (lr.manager_signature IS NOT NULL AND lr.manager_signature != '') AS has_manager_signature,
+              (lr.attachment_data IS NOT NULL AND lr.attachment_data != '') AS has_attachment,
+              lr.status, lr.admin_remarks, lr.reviewed_by, lr.reviewed_at,
+              lr.submitted_at, lr.archived,
+              COALESCE(NULLIF(p.name, ''), lr.employee_name) AS employee_name,
+              COALESCE(NULLIF(p.department, ''), lr.department) AS department,
+              p.email AS employee_email,
+              p.phone_number AS employee_phone
+       FROM leave_requests lr
+       LEFT JOIN persons p ON p.id = lr.person_id
+       ${whereSql}
+       ORDER BY lr.submitted_at ${sortOrder}, lr.id ${sortOrder}
+       LIMIT ? OFFSET ?`,
+      [...params, pageSize, offset]
+    );
+
+    const counts = { submitted: 0, approved: 0, rejected: 0, withdrawn: 0, total: 0 };
+    for (const s of summaryRows || []) {
+      const k = String(s.status || "submitted").toLowerCase();
+      const c = Number(s.cnt || 0);
+      if (Object.prototype.hasOwnProperty.call(counts, k)) {
+        counts[k] = c;
+      }
+      counts.total += c;
+    }
+
+    return res.json({
+      data: (rows || []).map(normalizeLeaveRowServer),
+      total,
+      page: safePage,
+      pageSize,
+      totalPages,
+      counts,
+    });
+  } catch (err) {
+    console.error("[GET /api/leave-requests] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load leave requests." } });
+  }
+});
+
+// GET /api/leave-requests/:id — Admin fetch single leave request details for PDF viewing
+app.get("/api/leave-requests/:id", requireAdmin, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ error: { message: "Invalid leave request ID." } });
+    }
+    const [rows] = await pool.query(
+      `SELECT lr.*,
+              COALESCE(NULLIF(p.name, ''), lr.employee_name) AS employee_name,
+              COALESCE(NULLIF(p.department, ''), lr.department) AS department,
+              p.email AS employee_email,
+              p.phone_number AS employee_phone,
+              p.address AS employee_address
+       FROM leave_requests lr
+       LEFT JOIN persons p ON p.id = lr.person_id
+       WHERE lr.id = ?
+       LIMIT 1`,
+      [id]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ error: { message: "Leave request not found." } });
+    }
+    return res.json({ data: normalizeLeaveRowServer(rows[0]) });
+  } catch (err) {
+    console.error("[GET /api/leave-requests/:id] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to load leave request." } });
+  }
+});
+
+function formatLeaveRefNoServer(id) {
+  const n = Number(id || 0);
+  return n > 0 ? `AR-${String(n).padStart(6, "0")}` : "AR-000000";
+}
+
+function buildLeaveSubmittedAdminEmailTemplate({
+  leaveRequest,
+  person = null,
+  reviewUrl = "https://attendance.multifactors-sales.com/admin/leave-requests",
+}) {
+  const refNo = formatLeaveRefNoServer(leaveRequest?.id);
+  const name = person?.name || leaveRequest?.employee_name || "Employee";
+  const empId = String(leaveRequest?.person_id || person?.id || "-");
+  const dept = leaveRequest?.department || person?.department || "Unassigned";
+  const managerName = leaveRequest?.manager_name || "Not specified";
+  const contactNo = leaveRequest?.contact_number || person?.phone_number || "Not provided";
+  const leaveTypeDisplay =
+    leaveRequest?.leave_type === "Other" && leaveRequest?.other_leave_type
+      ? `Other (${leaveRequest.other_leave_type})`
+      : leaveRequest?.leave_type || "Leave";
+
+  const startYmd = String(leaveRequest?.start_date || "").slice(0, 10);
+  const endYmd = String(leaveRequest?.end_date || startYmd).slice(0, 10);
+  const isSingleDay = !endYmd || endYmd === startYmd;
+  const shortDateRange = isSingleDay
+    ? formatHumanDateShortServer(startYmd)
+    : `${formatHumanDateShortServer(startYmd)} – ${formatHumanDateShortServer(endYmd)}`;
+  const longDateRange = isSingleDay
+    ? formatHumanDateLongServer(startYmd)
+    : `${formatHumanDateLongServer(startYmd)} – ${formatHumanDateLongServer(endYmd)}`;
+
+  const totalDays = Number(leaveRequest?.total_days || 1);
+  const durationDisplay = `${totalDays} ${totalDays === 1 ? "working day" : "working days"} (${formatDurationLabelServer(
+    leaveRequest?.duration_type
+  )})`;
+  const reason = String(leaveRequest?.reason || "—").trim();
+  const hasAttachment = Boolean(leaveRequest?.attachment_data || leaveRequest?.has_attachment);
+  const attachmentLabel = hasAttachment
+    ? `${leaveRequest?.attachment_name || "supporting-document"} (attached to this email)`
+    : "None";
+
+  const subject = `New Leave Request — ${name} (${leaveTypeDisplay}, ${shortDateRange}) [${refNo}]`;
+
+  const textLines = [
+    "Multifactors Sales — Attendance & Leave System",
+    "",
+    `A new Absence / Leave Request has been submitted and is awaiting HR / Manager review.`,
+    "",
+    `Reference No.: ${refNo}`,
+    `Employee: ${name} (ID: ${empId})`,
+    `Department: ${dept}`,
+    `Manager / Supervisor: ${managerName}`,
+    `Type of Absence: ${leaveTypeDisplay}`,
+    `Dates of Absence: ${longDateRange}`,
+    `Duration: ${durationDisplay}`,
+    `Contact Number: ${contactNo}`,
+    `Supporting Document: ${attachmentLabel}`,
+    "",
+    `Reason for Absence:`,
+    reason,
+    "",
+    `Review & Approve in Admin Panel: ${reviewUrl}`,
+    "",
+    "This is an automated notification from Multifactors Sales Attendance System.",
+  ];
+  const text = textLines.join("\n");
+
+  const html = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background-color:#f4f7f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background:#237227;color:#ffffff;padding:20px 24px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">New Absence / Leave Request Submitted</h2>
+      <p style="margin:4px 0 0;font-size:12px;opacity:0.9;">Multifactors Sales — Attendance &amp; HR Management</p>
+    </div>
+    <div style="padding:24px;line-height:1.6;font-size:14px;">
+      <p style="margin-top:0;"><strong>${escapeHtmlServer(name)}</strong> submitted a new leave request awaiting Manager / HR review.</p>
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;">
+        <tr><td style="padding:8px 12px;font-weight:700;width:165px;border-bottom:1px solid #e5e7eb;">Reference No.:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;font-family:monospace;font-weight:700;">${escapeHtmlServer(refNo)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Employee:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;"><strong>${escapeHtmlServer(name)}</strong> (ID: ${escapeHtmlServer(empId)})</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Department:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(dept)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Manager:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(managerName)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Type of Absence:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;"><strong style="color:#237227;">${escapeHtmlServer(leaveTypeDisplay)}</strong></td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Dates of Absence:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(longDateRange)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Duration:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(durationDisplay)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Contact Number:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(contactNo)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;">Supporting Document:</td><td style="padding:8px 12px;">${escapeHtmlServer(attachmentLabel)}</td></tr>
+      </table>
+      <div style="margin:16px 0;background:#f8fafc;border-left:4px solid #237227;border-radius:6px;padding:12px 14px;">
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:#475569;margin-bottom:4px;">Reason for Absence</div>
+        <div style="font-size:14px;color:#1f2937;white-space:pre-wrap;">${escapeHtmlServer(reason)}</div>
+      </div>
+      <div style="margin:22px 0 8px;text-align:center;">
+        <a href="${escapeHtmlServer(reviewUrl)}" style="display:inline-block;padding:11px 22px;background:#237227;color:#ffffff;text-decoration:none;font-weight:700;font-size:14px;border-radius:8px;">Review &amp; Approve in Admin Panel</a>
+      </div>
+      <p style="margin-top:24px;font-size:12px;color:#6b7280;border-top:1px solid #e5e7eb;padding-top:12px;">
+        <em>This is an automated notification from Multifactors Sales Attendance System.</em>
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  return { subject, html, text };
+}
+
+async function sendLeaveSubmittedAdminEmailServer({
+  leaveRequest,
+  person = null,
+  triggerSource = "leave_submit",
+  emailSender = null,
+}) {
+  const workDate =
+    /^\d{4}-\d{2}-\d{2}$/.test(String(leaveRequest?.start_date || "").slice(0, 10))
+      ? String(leaveRequest.start_date).slice(0, 10)
+      : getManilaNowParts(new Date()).dateYmd;
+  const empName =
+    person?.name || leaveRequest?.employee_name || `Employee ${leaveRequest?.person_id || ""}`;
+
+  try {
+    await ensureEmailNotificationTables();
+  } catch (_) {}
+
+  let recipients = [];
+  try {
+    const settings = await getEmailNotificationSettingsRow();
+    recipients = parseEmailListServer(settings?.admin_emails || "");
+  } catch (err) {
+    console.warn("[sendLeaveSubmittedAdminEmailServer] settings lookup warning:", err.message);
+  }
+  if (recipients.length === 0) {
+    recipients = ["multifactorssales@gmail.com"];
+  }
+
+  // Extract raw base64 supporting document attachment (if employee uploaded one)
+  const attachments = [];
+  if (leaveRequest?.attachment_data && typeof leaveRequest.attachment_data === "string") {
+    const commaIdx = leaveRequest.attachment_data.indexOf(",");
+    if (commaIdx > 0) {
+      const b64 = leaveRequest.attachment_data.slice(commaIdx + 1).trim();
+      if (b64) {
+        attachments.push({
+          filename: leaveRequest.attachment_name || "supporting-document.jpg",
+          content: b64,
+        });
+      }
+    }
+  }
+
+  const tpl = buildLeaveSubmittedAdminEmailTemplate({ leaveRequest, person });
+  const senderFn =
+    typeof emailSender === "function"
+      ? emailSender
+      : typeof app?.locals?.emailSender === "function"
+      ? app.locals.emailSender
+      : sendResendEmailServer;
+
+  let sent = 0;
+  let failed = 0;
+  let lastError = null;
+  let lastId = null;
+
+  for (const recipientEmail of recipients) {
+    let sendRes;
+    try {
+      sendRes = await senderFn({
+        to: recipientEmail,
+        subject: tpl.subject,
+        html: tpl.html,
+        text: tpl.text,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+    } catch (err) {
+      sendRes = { ok: false, error: err?.message || "Unexpected email sending error." };
+    }
+
+    if (sendRes?.ok) {
+      sent++;
+      lastId = sendRes.id || lastId;
+      await pool
+        .query(
+          `INSERT INTO email_notification_logs
+            (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+           VALUES (?, ?, ?, ?, ?, ?, 'sent', ?, NULL, NULL, ?)`,
+          [
+            workDate,
+            "leave_submitted",
+            String(leaveRequest?.person_id || ""),
+            empName,
+            recipientEmail,
+            tpl.subject,
+            sendRes.id || null,
+            triggerSource,
+          ]
+        )
+        .catch(() => {});
+    } else {
+      failed++;
+      lastError = String(sendRes?.error || "Failed to send email via Resend.");
+      await pool
+        .query(
+          `INSERT INTO email_notification_logs
+            (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+           VALUES (?, ?, ?, ?, ?, ?, 'failed', NULL, ?, NULL, ?)`,
+          [
+            workDate,
+            "leave_submitted",
+            String(leaveRequest?.person_id || ""),
+            empName,
+            recipientEmail,
+            tpl.subject,
+            lastError,
+            triggerSource,
+          ]
+        )
+        .catch(() => {});
+    }
+  }
+
+  return {
+    status: sent > 0 ? "sent" : failed > 0 ? "failed" : "skipped",
+    recipients,
+    sent,
+    failed,
+    attachmentIncluded: attachments.length > 0,
+    providerMessageId: lastId,
+    error: lastError,
+  };
+}
+
+function buildLeaveStatusEmailTemplate({ leaveRequest, person = null, status = "approved" }) {
+  const isApproved = String(status || "").trim().toLowerCase() === "approved";
+  const refNo = formatLeaveRefNoServer(leaveRequest?.id);
+  const name = person?.name || leaveRequest?.employee_name || "Employee";
+  const empId = String(leaveRequest?.person_id || person?.id || "-");
+  const dept = leaveRequest?.department || person?.department || "Unassigned";
+  const leaveTypeDisplay =
+    leaveRequest?.leave_type === "Other" && leaveRequest?.other_leave_type
+      ? `Other (${leaveRequest.other_leave_type})`
+      : leaveRequest?.leave_type || "Leave";
+
+  const startYmd = String(leaveRequest?.start_date || "").slice(0, 10);
+  const endYmd = String(leaveRequest?.end_date || startYmd).slice(0, 10);
+  const isSingleDay = !endYmd || endYmd === startYmd;
+  const shortDateRange = isSingleDay
+    ? formatHumanDateShortServer(startYmd)
+    : `${formatHumanDateShortServer(startYmd)} – ${formatHumanDateShortServer(endYmd)}`;
+  const longDateRange = isSingleDay
+    ? formatHumanDateLongServer(startYmd)
+    : `${formatHumanDateLongServer(startYmd)} – ${formatHumanDateLongServer(endYmd)}`;
+
+  const totalDays = Number(leaveRequest?.total_days || 1);
+  const durationDisplay = `${totalDays} ${totalDays === 1 ? "day" : "days"} (${formatDurationLabelServer(
+    leaveRequest?.duration_type
+  )})`;
+  const reviewedBy = leaveRequest?.reviewed_by || "HR / Management";
+  const reviewedOnYmd = String(leaveRequest?.reviewed_at || "").slice(0, 10);
+  const reviewedOnDisplay = reviewedOnYmd
+    ? formatHumanDateShortServer(reviewedOnYmd)
+    : formatHumanDateShortServer(getManilaNowParts(new Date()).dateYmd);
+  const comments = String(leaveRequest?.admin_remarks || "").trim();
+
+  const statusLabel = isApproved ? "APPROVED" : "REJECTED";
+  const actionVerb = isApproved ? "Approved" : "Rejected";
+  const headerBg = isApproved ? "#237227" : "#dc2626";
+  const statusColor = isApproved ? "#237227" : "#dc2626";
+  const statusPillBg = isApproved ? "#ecfdf5" : "#fef2f2";
+  const statusPillBorder = isApproved ? "#a7f3d0" : "#fecaca";
+
+  const subject = `Leave Request ${actionVerb} — ${leaveTypeDisplay} (${shortDateRange}) [${refNo}]`;
+
+  const attendanceNoteText = isApproved
+    ? 'Attendance Note: Your attendance record for the date(s) above is logged as "submitted a leave form.", and automated Missing Time-In / Missing Time-Out reminders are paused for those date(s).'
+    : "Important: The leave entry has been removed from Attendance Records for the date(s) above, and regular attendance scanning and automated Missing Time-In / Time-Out reminders will apply. Please coordinate with HR / Admin if you have any questions.";
+
+  const textLines = [
+    `Multifactors Sales — Attendance System`,
+    ``,
+    `Hi ${name},`,
+    ``,
+    `Your Absence / Leave Request has been ${statusLabel} by HR / Management.`,
+    ``,
+    `Reference No.: ${refNo}`,
+    `Employee ID: ${empId}`,
+    `Department: ${dept}`,
+    `Type of Absence: ${leaveTypeDisplay}`,
+    `Dates of Absence: ${longDateRange}`,
+    `Duration: ${durationDisplay}`,
+    `Status: ${statusLabel}`,
+    `Reviewed By: ${reviewedBy}`,
+    `Reviewed On: ${reviewedOnDisplay}`,
+    ...(comments ? [``, `Manager Comments: ${comments}`] : []),
+    ``,
+    attendanceNoteText,
+    ``,
+    `This is an automated notification from Multifactors Sales Attendance System.`,
+  ];
+  const text = textLines.join("\n");
+
+  const commentsHtml = comments
+    ? `<div style="margin:16px 0;background:#f8fafc;border-left:4px solid ${headerBg};border-radius:6px;padding:12px 14px;">
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:#475569;margin-bottom:4px;">Manager Comments</div>
+        <div style="font-size:14px;color:#1f2937;white-space:pre-wrap;">${escapeHtmlServer(comments)}</div>
+      </div>`
+    : "";
+
+  const attendanceNoteHtml = isApproved
+    ? `<div style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;padding:12px 14px;color:#065f46;font-size:13px;">
+        <strong>Attendance Note:</strong> Your attendance record for the date(s) above is logged as <strong>&ldquo;submitted a leave form.&rdquo;</strong>, and automated Missing Time-In / Missing Time-Out reminders are paused for those date(s).
+      </div>`
+    : `<div style="background:#fef3c7;border:1px solid #fde68a;border-radius:8px;padding:12px 14px;color:#92400e;font-size:13px;">
+        <strong>Important:</strong> The leave entry has been removed from Attendance Records for the date(s) above, and regular attendance scanning and automated Missing Time-In / Time-Out reminders will apply. Please coordinate with <strong>HR / Admin</strong> if you have any questions.
+      </div>`;
+
+  const html = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background-color:#f4f7f5;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e7eb;">
+    <div style="background:${headerBg};color:#ffffff;padding:20px 24px;">
+      <h2 style="margin:0;font-size:18px;font-weight:700;">Multifactors Sales — Attendance System</h2>
+    </div>
+    <div style="padding:24px;line-height:1.6;font-size:14px;">
+      <p style="margin-top:0;">Hi <strong>${escapeHtmlServer(name)}</strong>,</p>
+      <p>Your Absence / Leave Request has been <strong style="color:${statusColor};">${statusLabel}</strong> by HR / Management.</p>
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;">
+        <tr><td style="padding:8px 12px;font-weight:700;width:155px;border-bottom:1px solid #e5e7eb;">Reference No.:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;font-family:monospace;font-weight:700;">${escapeHtmlServer(refNo)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Employee ID:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(empId)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Department:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(dept)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Type of Absence:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(leaveTypeDisplay)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Dates of Absence:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(longDateRange)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Duration:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(durationDisplay)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Status:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;"><span style="display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700;color:${statusColor};background:${statusPillBg};border:1px solid ${statusPillBorder};">${statusLabel}</span></td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;border-bottom:1px solid #e5e7eb;">Reviewed By:</td><td style="padding:8px 12px;border-bottom:1px solid #e5e7eb;">${escapeHtmlServer(reviewedBy)}</td></tr>
+        <tr><td style="padding:8px 12px;font-weight:700;">Reviewed On:</td><td style="padding:8px 12px;">${escapeHtmlServer(reviewedOnDisplay)}</td></tr>
+      </table>
+      ${commentsHtml}
+      ${attendanceNoteHtml}
+      <p style="margin-top:24px;font-size:12px;color:#6b7280;border-top:1px solid #e5e7eb;padding-top:12px;">
+        <em>This is an automated notification from Multifactors Sales Attendance System.</em>
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  return { subject, html, text };
+}
+
+async function sendLeaveDecisionEmailServer({
+  leaveRequest,
+  nextStatus,
+  triggerSource = "leave_review",
+  emailSender = null,
+}) {
+  const statusNorm = String(nextStatus || "").trim().toLowerCase();
+  if (!["approved", "rejected"].includes(statusNorm)) {
+    return { status: "not_applicable", recipientEmail: null, error: null, providerMessageId: null };
+  }
+
+  const notifType = statusNorm === "approved" ? "leave_approved" : "leave_rejected";
+  const workDate =
+    /^\d{4}-\d{2}-\d{2}$/.test(String(leaveRequest?.start_date || "").slice(0, 10))
+      ? String(leaveRequest.start_date).slice(0, 10)
+      : getManilaNowParts(new Date()).dateYmd;
+
+  try {
+    await ensureEmailNotificationTables();
+  } catch (_) {}
+
+  let person = null;
+  try {
+    const [pRows] = await pool.query(
+      "SELECT id, name, department, email FROM persons WHERE id = ? LIMIT 1",
+      [String(leaveRequest?.person_id || "")]
+    );
+    person = (pRows && pRows[0]) || null;
+  } catch (err) {
+    console.warn("[sendLeaveDecisionEmailServer] person lookup warning:", err.message);
+  }
+
+  const cleanEmail = String(person?.email || leaveRequest?.employee_email || "").trim().toLowerCase();
+  const validEmail = EMAIL_REGEX.test(cleanEmail) ? cleanEmail : null;
+  const empName = person?.name || leaveRequest?.employee_name || `Employee ${leaveRequest?.person_id || ""}`;
+
+  if (!validEmail) {
+    const skipMsg = "No valid email on file in Persons";
+    await pool
+      .query(
+        `INSERT INTO email_notification_logs
+          (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+         VALUES (?, ?, ?, ?, '(none)', ?, 'skipped', NULL, ?, NULL, ?)`,
+        [
+          workDate,
+          notifType,
+          String(leaveRequest?.person_id || ""),
+          empName,
+          `Skipped: Leave Request ${statusNorm === "approved" ? "Approved" : "Rejected"} (${formatLeaveRefNoServer(leaveRequest?.id)})`,
+          skipMsg,
+          triggerSource,
+        ]
+      )
+      .catch(() => {});
+
+    return {
+      status: "skipped",
+      recipientEmail: null,
+      error: skipMsg,
+      providerMessageId: null,
+    };
+  }
+
+  const tpl = buildLeaveStatusEmailTemplate({ leaveRequest, person, status: statusNorm });
+  const senderFn = typeof emailSender === "function" ? emailSender : sendResendEmailServer;
+
+  let sendRes;
+  try {
+    sendRes = await senderFn({
+      to: validEmail,
+      subject: tpl.subject,
+      html: tpl.html,
+      text: tpl.text,
+    });
+  } catch (err) {
+    sendRes = { ok: false, error: err?.message || "Unexpected email sending error." };
+  }
+
+  if (sendRes?.ok) {
+    await pool
+      .query(
+        `INSERT INTO email_notification_logs
+          (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+         VALUES (?, ?, ?, ?, ?, ?, 'sent', ?, NULL, NULL, ?)`,
+        [
+          workDate,
+          notifType,
+          String(leaveRequest?.person_id || ""),
+          empName,
+          validEmail,
+          tpl.subject,
+          sendRes.id || null,
+          triggerSource,
+        ]
+      )
+      .catch(() => {});
+
+    return {
+      status: "sent",
+      recipientEmail: validEmail,
+      error: null,
+      providerMessageId: sendRes.id || null,
+    };
+  }
+
+  const errMsg = String(sendRes?.error || "Failed to send email via Resend.");
+  await pool
+    .query(
+      `INSERT INTO email_notification_logs
+        (work_date, notification_type, target_person_id, target_person_name, recipient_email, subject, status, provider_message_id, error_message, dedupe_key, trigger_source)
+       VALUES (?, ?, ?, ?, ?, ?, 'failed', NULL, ?, NULL, ?)`,
+      [
+        workDate,
+        notifType,
+        String(leaveRequest?.person_id || ""),
+        empName,
+        validEmail,
+        tpl.subject,
+        errMsg,
+        triggerSource,
+      ]
+    )
+    .catch(() => {});
+
+  return {
+    status: "failed",
+    recipientEmail: validEmail,
+    error: errMsg,
+    providerMessageId: null,
+  };
+}
+
+// PATCH /api/leave-requests/:id/status — Admin Approve / Reject / Reset status
+app.patch("/api/leave-requests/:id/status", requireAdmin, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ error: { message: "Invalid leave request ID." } });
+    }
+    const nextStatus = String(req.body?.status || "").trim().toLowerCase();
+    if (!["submitted", "approved", "rejected"].includes(nextStatus)) {
+      return res.status(400).json({ error: { message: "Status must be 'submitted', 'approved', or 'rejected'." } });
+    }
+    const adminRemarks =
+      req.body?.admin_remarks !== undefined
+        ? String(req.body.admin_remarks || "").trim().slice(0, 1000) || null
+        : undefined;
+    const mgrSigCheck = sanitizeSignatureDataUrlServer(req.body?.manager_signature);
+    if (mgrSigCheck.error) {
+      return res.status(400).json({ error: { message: mgrSigCheck.error } });
+    }
+
+    const [existingRows] = await pool.query("SELECT * FROM leave_requests WHERE id = ? LIMIT 1", [id]);
+    if (!existingRows || existingRows.length === 0) {
+      return res.status(404).json({ error: { message: "Leave request not found." } });
+    }
+    const existing = normalizeLeaveRowServer(existingRows[0]);
+
+    const reviewerName = req.staffUser?.name || req.staffUser?.email || "Admin";
+    const nowManila = getManilaNowParts(new Date());
+    const reviewedAt =
+      nextStatus === "submitted"
+        ? null
+        : `${nowManila.dateYmd} ${nowManila.timeHm}:${String(new Date().getSeconds()).padStart(2, "0")}`;
+    const reviewedBy = nextStatus === "submitted" ? null : reviewerName;
+    const finalRemarks = adminRemarks !== undefined ? adminRemarks : existing.admin_remarks;
+    const finalManagerSignature =
+      nextStatus === "submitted"
+        ? null
+        : mgrSigCheck.provided
+        ? mgrSigCheck.value
+        : existing.manager_signature || null;
+
+    const updated = {
+      ...existing,
+      status: nextStatus,
+      admin_remarks: finalRemarks,
+      manager_signature: finalManagerSignature,
+      reviewed_by: reviewedBy,
+      reviewed_at: reviewedAt,
+    };
+
+    // Sync leave status and attendance log rows atomically
+    const shouldKeepAttendanceActive = nextStatus !== "rejected" && Number(updated.archived || 0) === 0;
+    await withDbTransactionServer(async (conn) => {
+      await conn.query(
+        `UPDATE leave_requests
+         SET status = ?, admin_remarks = ?, manager_signature = ?, reviewed_by = ?, reviewed_at = ?
+         WHERE id = ?`,
+        [nextStatus, finalRemarks, finalManagerSignature, reviewedBy, reviewedAt, id]
+      );
+      await syncLeaveAttendanceRowsServer(updated, { active: shouldKeepAttendanceActive, dbConn: conn });
+    });
+
+    // Send automated Gmail notification when approved or rejected (if status or remarks changed)
+    let emailNotification = {
+      status: "not_applicable",
+      recipientEmail: null,
+      error: null,
+      providerMessageId: null,
+    };
+    const shouldNotify =
+      req.body?.send_email !== false &&
+      (nextStatus === "approved" || nextStatus === "rejected") &&
+      (String(existing.status || "submitted").toLowerCase() !== nextStatus ||
+        String(existing.admin_remarks || "") !== String(finalRemarks || ""));
+
+    if (shouldNotify) {
+      emailNotification = await sendLeaveDecisionEmailServer({
+        leaveRequest: updated,
+        nextStatus,
+        triggerSource: "leave_review",
+      });
+    }
+
+    return res.json({ success: true, data: updated, emailNotification });
+  } catch (err) {
+    console.error("[PATCH /api/leave-requests/:id/status] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to update leave request status." } });
+  }
+});
+
+// PATCH /api/leave-requests/:id/archive — Admin archive / restore leave request & linked attendance rows
+app.patch("/api/leave-requests/:id/archive", requireAdmin, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ error: { message: "Invalid leave request ID." } });
+    }
+    const archived = req.body?.archived ? 1 : 0;
+    const [existingRows] = await pool.query("SELECT * FROM leave_requests WHERE id = ? LIMIT 1", [id]);
+    if (!existingRows || existingRows.length === 0) {
+      return res.status(404).json({ error: { message: "Leave request not found." } });
+    }
+    const existing = normalizeLeaveRowServer(existingRows[0]);
+    const updated = { ...existing, archived };
+    const stLower = String(updated.status || "submitted").toLowerCase();
+    const shouldKeepAttendanceActive = archived === 0 && !["rejected", "withdrawn"].includes(stLower);
+    await withDbTransactionServer(async (conn) => {
+      await conn.query("UPDATE leave_requests SET archived = ? WHERE id = ?", [archived, id]);
+      await syncLeaveAttendanceRowsServer(updated, { active: shouldKeepAttendanceActive, dbConn: conn });
+    });
+
+    return res.json({ success: true, data: updated });
+  } catch (err) {
+    console.error("[PATCH /api/leave-requests/:id/archive] Error:", err.message);
+    return res.status(500).json({ error: { message: err.message || "Failed to update leave request archive state." } });
+  }
+});
+
 // Serve Frontend with static caching to reduce unnecessary bandwidth downloads
 const staticDir = fs.existsSync(path.join(__dirname, "build"))
   ? path.join(__dirname, "build")
@@ -7894,6 +10723,7 @@ if (process.env.SKIP_SERVER_LISTEN !== "1") {
     fetchDahuaAttendanceRecordsWithFetcher,
     syncDeduplicatedAttendanceToDb,
     computeAttendanceStatusServer,
+    computeAttendanceSummaryServer,
     groupFieldAttendanceCards,
     filterFieldAttendanceCardGroups,
     resolvePayrollDefaultCutoffServer,
@@ -7907,5 +10737,14 @@ if (process.env.SKIP_SERVER_LISTEN !== "1") {
     detectMissingPunchesForDateServer,
     runMissingPunchNotificationCheckServer,
     sendResendEmailServer,
+    LEAVE_ATTENDANCE_STATUS_LABEL,
+    OFFICIAL_LEAVE_TYPES,
+    enumerateLeaveDatesServer,
+    enumerateWorkingLeaveDatesServer,
+    buildLeaveSubmittedAdminEmailTemplate,
+    sendLeaveSubmittedAdminEmailServer,
+    buildLeaveStatusEmailTemplate,
+    sendLeaveDecisionEmailServer,
+    withDbTransactionServer,
   };
 }

@@ -144,6 +144,8 @@ export function drawPayslipOnDoc(
     net: netOverride = null,
     cashAdvanceTotalInPeriod = 0,
     expensesTotalInPeriod = 0,
+    approvedLeaveDays = 0,
+    unpaidLeaveDays = 0,
     logo = null,
     payday = null,
   },
@@ -401,6 +403,12 @@ export function drawPayslipOnDoc(
     summaryParts.push(`late ${Number(payroll.lateCount || 0)}x`);
   }
   summaryParts.push(`${Number(absentCount || 0)} absent`);
+  if (Number(approvedLeaveDays || 0) > 0) {
+    summaryParts.push(`${formatHours(round2(approvedLeaveDays))}d leave`);
+  }
+  if (Number(unpaidLeaveDays || 0) > 0) {
+    summaryParts.push(`${formatHours(round2(unpaidLeaveDays))}d unpaid leave`);
+  }
   setFont("helvetica", "italic", 8, COLOR_MUTED);
   doc.text(summaryParts.join("  \u00b7  "), L, netY + S(6));
 

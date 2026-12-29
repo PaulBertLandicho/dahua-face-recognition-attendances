@@ -230,4 +230,117 @@ describe("PayrollPage cutoff-scoped lazy loading", () => {
       expect.objectContaining({ signal: expect.anything() })
     );
   });
+
+  test("displays approved leave badges (paid vs unpaid) without altering pay math and keeps full-leave employees visible", async () => {
+    fetchPayrollPeriodData.mockResolvedValue({
+      period: {
+        startDate: "2026-12-01",
+        endDate: "2026-12-15",
+        key: "2026-12-01_to_2026-12-15",
+      },
+      attendance: [
+        {
+          id: 10,
+          person_id: "1",
+          name: "Alice Reyes",
+          event: "time-in",
+          method: "face",
+          device_time: "2026-12-10 08:00:00",
+          status: "on-time",
+          ot_status: "pending",
+          archived: 0,
+        },
+        {
+          id: 11,
+          person_id: "1",
+          name: "Alice Reyes",
+          event: "time-out",
+          method: "face",
+          device_time: "2026-12-10 17:00:00",
+          status: "on-time",
+          ot_status: "pending",
+          archived: 0,
+        },
+      ],
+      payrollPeriods: [],
+      expenses: [],
+      approvedLeaves: [
+        {
+          id: 101,
+          person_id: "1",
+          leave_type: "Sick",
+          start_date: "2026-12-11",
+          end_date: "2026-12-11",
+          duration_type: "full_day",
+          total_days: 1,
+          status: "approved",
+          archived: 0,
+        },
+        {
+          id: 102,
+          person_id: "2",
+          leave_type: "Time Off Without Pay",
+          start_date: "2026-12-08",
+          end_date: "2026-12-09",
+          duration_type: "full_day",
+          total_days: 2,
+          status: "approved",
+          archived: 0,
+        },
+      ],
+      meta: {
+        persons: [
+          {
+            id: "1",
+            name: "Alice Reyes",
+            department: "IT-STAFF",
+            daily_rate: 500,
+            late_penalty: 10,
+            sss: "",
+            pag_ibig: "",
+            philhealth: "",
+            cash_advance: 0,
+          },
+          {
+            id: "2",
+            name: "Bob Santos",
+            department: "UTILITY",
+            daily_rate: 450,
+            late_penalty: 10,
+            sss: "",
+            pag_ibig: "",
+            philhealth: "",
+            cash_advance: 0,
+          },
+        ],
+        departmentRates: [
+          { department: "IT-STAFF", daily_rate: 500 },
+          { department: "UTILITY", daily_rate: 450 },
+        ],
+        settings: { morning_start: "08:00", afternoon_end: "17:00", morning_grace_minutes: 15 },
+        holidays: [],
+      },
+    });
+    syncPayrollPeriodRows.mockResolvedValue({ payrollPeriods: [], synced: 0 });
+
+    render(<PayrollPage />);
+
+    // Both Alice (worked + 1d Sick leave) and Bob (0 punches, 2d Unpaid Leave) are visible
+    expect(await screen.findByText("Alice Reyes")).toBeInTheDocument();
+    expect(screen.getByText("Bob Santos")).toBeInTheDocument();
+    expect(screen.getByText("1d Sick")).toBeInTheDocument();
+    expect(screen.getByText("2d Unpaid Leave")).toBeInTheDocument();
+
+    // Pay math is strictly unchanged: Alice has 1 day present (gross 500), Bob has 0 days present (gross 0)
+    await waitFor(() => {
+      expect(syncPayrollPeriodRows).toHaveBeenCalled();
+    });
+    const syncedRows = syncPayrollPeriodRows.mock.calls[0][1];
+    const aliceRow = syncedRows.find((r) => String(r.person_id) === "1");
+    const bobRow = syncedRows.find((r) => String(r.person_id) === "2");
+    expect(aliceRow.days_present).toBe(1);
+    expect(aliceRow.gross).toBe(500);
+    expect(bobRow.days_present).toBe(0);
+    expect(bobRow.gross).toBe(0);
+  });
 });
